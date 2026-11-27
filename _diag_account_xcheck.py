@@ -159,6 +159,31 @@ def main():
           + pad(f"{tot['led'] - tot['tgt']:+,.0f}", 11)
           + pad(f"{tot['acct'] - tot['tgt']:+,.0f}", 11))
 
+    # ---------------- 【1b】账户有、但不在策略范围里的资产 ----------------
+    # 这一段是 2026-11-27 真实账户第一次拉下来才发现的缺口：
+    # 上面那张表只遍历 `_signal.json` 里的币，于是 AVAX / CRV 这种「压根不在币池」
+    # 的持仓**一行都不会出现**，SNX 这种观察名单里的也被 `watch` 过滤掉了。
+    # 结果是账户 2,148 U 现货、表里只有 1,100 U，剩下 900 多凭空消失 ——
+    # 而且消失得毫无提示。**对账表最不该做的事就是选择性失明。**
+    _pool = {o["c"] for o in sig["coins"]}
+    _watch = {o["c"] for o in sig["coins"] if o.get("watch")}
+    extra = [(k, v["usd"]) for k, v in aspot.items()
+             if k != "USDT" and k not in _pool and v["usd"] >= 5.0]
+    extra += [(k, aspot[k]["usd"]) for k in _watch
+              if k in aspot and aspot[k]["usd"] >= 5.0]
+    if extra:
+        print("\n【1b】账户持有，但不在策略币池里（上面那张表看不见它们）")
+        print("-" * 104)
+        for c, u in sorted(extra, key=lambda x: -x[1]):
+            tag = ("观察名单（策略明确不持仓）" if c in _watch else "不在币池")
+            print(f"  {c:8} {u:>9,.0f} U   {tag}")
+        print("-" * 104)
+        print(f"  合计 {sum(u for _, u in extra):,.0f} U　"
+              f"占现货 {sum(u for _, u in extra) / max(snap['spot_value'], 1) * 100:.0f}%")
+        print("  → 这些钱不归策略管，也就没有「目标」。要把它从敞口统计里剔掉，")
+        print("    否则总敞口、权益、CAPITAL 全部偏高。若其中某个其实该被管理，")
+        print("    那是币池错了，不是账户错了。")
+
     # ---------------- 【2】永续层 ----------------
     print("\n【2】永续层（目标 = target − 现货目标）")
     print("-" * 104)
