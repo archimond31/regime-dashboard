@@ -118,6 +118,41 @@ def _bj(bar):
         return bar
 
 
+def _qty(q):
+    """枚数的显示格式：整数币不加小数，小币给到能看出差别的位数。
+
+    统一用 `%.6f` 会让 268.4 枚 XRP 后面拖一串 0，而 0.174 枚 ZEC 反倒看不出变化 ——
+    币的"一枚"在 60 U 和 700 U 之间差了 12 倍，同一个格式套不住。
+    """
+    if q is None:
+        return "—"
+    if q >= 1000:
+        return f"{q:,.0f}"
+    if q >= 1:
+        return f"{q:,.4f}".rstrip("0").rstrip(".")
+    return f"{q:.6f}".rstrip("0").rstrip(".")
+
+
+def _acct_spot():
+    """现货真实余额（{coin: {qty,usd,px}}）与快照时刻。读不到返回 ({}, None)。
+
+    **这是唯一一处让页面依赖交易所快照的地方**，所以失败必须安静地降级：
+    没有快照就用台账成本数量 × 现价兜底，并在表注里写明这一列不是实测。
+    不能反过来——让整页渲染因为余额读不到而失败。
+    """
+    try:
+        import binance_account as BA
+        if not BA.enabled():
+            return {}, None
+        s = BA.read_snapshot(max_age_min=24 * 60)
+        if not s or not s.get("perp_ok", True):
+            return {}, None
+        return ({k: v for k, v in (s.get("spot") or {}).items()
+                 if k not in BA.CASH_LIKE}, s.get("ts"))
+    except Exception:                                        # noqa: BLE001
+        return {}, None
+
+
 def pct(v, sign=False):
     if v is None:
         return "—"
@@ -267,9 +302,17 @@ _EST = set(d.get("spot_est") or [])
 # 就再也不等于账户状态了 —— 而看的人只会读成「我的敞口是 0.50×」。
 # **文本在算完 _ssum 之后才拼**（它要用到现货合计），别在这里提前拼。
 _PN = TK.perp_net()
+# 成本（台账）与真实余额（交易快照）—— 数量/现值/买价/浮盈四列要用。
+# 两个来源分工明确：**成本只有一个来源（台账），余额只有一个来源（交易所）**。
+# 不要再从余额反推成本，也不要拿成本数量冒充余额 —— 2026-11-27 已经因为
+# 「从缺失的字段推断数值」吃过一次 954 U 的教训。
+_COST = TK.spot_cost_by_coin()
+_ACCT, _ACCT_TS = _acct_spot()
 if _SPOT:
     _srows = ""
     _ssum = 0.0
+    _vsum = 0.0        # 现值合计（实测口径，缺快照时用现价 × 台账成本数量）
+    _csum = 0.0        # 成本额合计
     for o in COINS:
         v = _SPOT.get(o["c"])
         if not v:
@@ -303,6 +346,37 @@ if _SPOT:
                 dtxt, dcol = f"{diff:+,.0f} 待买", UP
         else:
             dtxt, dcol = f"{diff:+,.0f} 待卖", DN
+        # ---- 数量 / 现值 / 买价 / 浮盈 ----
+        # 数量与现值优先取**交易所快照**（事实）；没有快照时退回"台账成本数量 × 现价"，
+        # 并在表注里说明这一列是推的。**成本只有台账一个来源**，拿余额反推成本会更像真的
+        # 但其实是编的 —— 均价法下 成本额/枚数 才是我们唯一记过的那个价。
+        _ck = _COST.get(o["c"]) or {}
+        _a = _ACCT.get(o["c"]) or {}
+        _avg = _ck.get("avg")
+        _cq = float(_ck.get("qty") or 0.0)          # 台账成本对应的枚数
+        _cur = float(_a.get("px") or 0) or float(o.get("px") or 0)
+        _q = float(_a.get("qty") or 0) or _cq        # 真实枚数（优先实测）
+        _val = float(_a.get("usd") or 0) or (_q * _cur)
+        if _avg and _q > 0 and _val > 0:
+            _cost = _q * _avg
+            _pnl = _val - _cost
+            _pnl_pct = (_pnl / _cost) if _cost else None
+        else:
+            _pnl = _pnl_pct = None
+        # 账户枚数明显多于台账成本枚数 → 里面混了策略外的历史持仓（AAVE 171 U、LINK 24 U）。
+        # 这时浮盈是按**台账均价**给全部枚数估的，标出来，别让人以为那是精确成本。
+        _mix = bool(_cq > 0 and _q > _cq * 1.05)
+        _vsum += _val
+        _csum += (_q * _avg) if (_avg and _q) else 0.0
+        _qcell = (_qty(_q)
+                  + (f'<span style="color:#6a1b9a" title="账户枚数比台账成本多'
+                     f'（台账 {_qty(_cq)} 枚 / 成本 {_ck.get("cost", 0):,.0f} U），'
+                     f'多出的部分是策略外的历史持仓；浮盈按台账均价对全部枚数估算">※</span>'
+                     if _mix else ''))
+        _pnlcell = ("—" if _pnl is None else
+                    f'<span style="color:{UP if _pnl >= 0 else DN}">{_pnl:+,.0f}'
+                    + (f'（{_pnl_pct:+.1%}）' if _pnl_pct is not None else '')
+                    + '</span>')
         _srows += (
             f'<tr><td style="padding:7px 9px;border-bottom:1px solid {BD}"><b>{o["c"]}</b>'
             + (f'<span style="font-size:10px;color:{MU};border:1px solid {BD};'
@@ -312,6 +386,14 @@ if _SPOT:
             + f'</td>'
             f'<td style="padding:7px 9px;border-bottom:1px solid {BD};color:'
             f'{state_color(o["state"])}">{o["state"]}</td>'
+            f'<td style="padding:7px 9px;border-bottom:1px solid {BD};text-align:right;'
+            f'color:{TX if _q else MU}">{_qcell}</td>'
+            f'<td style="padding:7px 9px;border-bottom:1px solid {BD};text-align:right">'
+            f'{f"{_val:,.0f} U" if _val else "—"}</td>'
+            f'<td style="padding:7px 9px;border-bottom:1px solid {BD};text-align:right;color:{MU}">'
+            f'{px(_avg) if _avg else "—"}</td>'
+            f'<td style="padding:7px 9px;border-bottom:1px solid {BD};text-align:right;'
+            f'white-space:nowrap">{_pnlcell}</td>'
             f'<td style="padding:7px 9px;border-bottom:1px solid {BD};text-align:right">{v:,.0f} U</td>'
             f'<td style="padding:7px 9px;border-bottom:1px solid {BD};text-align:right">{tgt:,.0f} U</td>'
             f'<td style="padding:7px 9px;border-bottom:1px solid {BD};text-align:right;color:{dcol}">{dtxt}</td>'
@@ -336,17 +418,32 @@ if _SPOT:
         f'（保证金 + 闲置）台账里没有记录，权益只能看交易所。'
         f'现货和永续用的是同一个本金池，相加不是「多出来的钱」。</span>'
         if _PN["n"] else "")
+    # 标题里**不写「成本」**：成本有两个口径（台账 1,004 / 按台账均价推算全部枚数 1,189），
+    # 写一个、用另一个算浮盈，就会出现「1,227 − 1,004 应该 = 223，可浮盈只写了 38」这种
+    # 自相矛盾的一行。只留现值和浮盈，两数同源（_vsum 与 _vsum − _csum）。
     spot_block = (
         f'<h2 style="font-size:15px;margin:26px 0 10px;color:{TX}">'
-        f'现货底仓（{len(_SPOT)} 个 · {_ssum:,.0f} U）</h2>'
+        f'现货底仓（{len(_SPOT)} 个'
+        + (f' · 现值 {_vsum:,.0f} U · 浮盈 '
+           f'<span style="color:{UP if _vsum - _csum >= 0 else DN}">'
+           f'{_vsum - _csum:+,.0f} U</span>' if _vsum else '')
+        + f'）</h2>'
         f'<table style="width:100%;border-collapse:collapse;font-size:13px">'
         f'<tr style="background:#f5f5f5">'
         + "".join(f'<th style="padding:7px 9px;text-align:{al};font-size:12px;color:{MU};font-weight:500">{h}</th>'
-                  for h, al in [("品种", "left"), ("日线", "left"), ("持有", "right"),
+                  for h, al in [("品种", "left"), ("日线", "left"), ("数量", "right"),
+                                ("现值", "right"), ("买价", "right"), ("浮盈", "right"),
+                                ("持有", "right"),
                                 ("现货应持", "right"), ("差额", "right"), ("说明", "left")])
         + f'</tr>{_srows}</table>'
         f'<div style="font-size:12px;color:{MU};margin-top:8px;line-height:1.8">'
-        f'「持有」由工单台账推（已结算的建底仓 − 减底仓 − 清底仓）。'
+        f'<b>「数量 / 现值」取交易所账户实测</b>'
+        + (f'（快照 {_ACCT_TS[5:16]}）' if _ACCT_TS else '（<b>没有可用快照 → 按台账成本数量 × 现价推算</b>）')
+        + f'，<b>「买价」= 台账建底仓的加权均价</b>（减仓按均价法扣，所以卖出不改买价），'
+        f'<b>「浮盈」= 现值 − 数量 × 买价</b>。带 <b>※</b> 的行：账户枚数多于台账成本'
+        f'（多出的是策略外的历史持仓），浮盈是按台账均价对全部枚数估的，不是精确成本。'
+        f'<br>「持有」仍是<b>台账口径的成本金额</b>，与「现值」不是一回事：前者是你投进去多少，'
+        f'后者是现在值多少；「差额」也只拿它比，因为工单是按台账金额生成的。'
         f'现货底仓没有价格止损，退出只有两条：「日线翻 DOWN → 清底仓」'
         f'与「系数下调 → 减底仓」。'
         f'<br><b>「现货应持」只含底仓层</b>：target 是「峰值 = 底仓 + 加仓层」，'

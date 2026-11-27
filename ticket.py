@@ -560,6 +560,48 @@ def _cur_sig():
         return {}, PC.CAPITAL, {}
 
 
+def spot_cost_by_coin(items=None):
+    """逐币现货底仓的**成本**：数量 / 成本额 / 均价。从 done 的建·减·清底仓推。
+
+    采用**均价法**（不是先进先出）：减仓时按当前均价同比例扣掉数量与成本，
+    于是均价不变。理由不是它更准，而是它**更不容易骗人** —— 我们从来没记过份额批次，
+    用 FIFO 会造出一个"精确"的假批次；均价法至少让"卖出一部分不改变成本价"成立。
+
+    价格优先 `fill_px`（实际成交价），没有才退 `ref_px`（下单时的参考价）。
+    两个都没有就返回 `avg=None` —— 页面显示「—」，**不要拿别的东西替它编一个价**。
+
+    返回 {coin: {"qty": 枚数, "cost": 成本U, "avg": 均价 or None, "n": 单数}}
+    """
+    items = load()["items"] if items is None else items
+    out = {}
+    for i in items:
+        if i.get("status") != "done":
+            continue
+        if i.get("kind") not in ("建底仓", "减底仓", "清底仓"):
+            continue
+        amt = i.get("fill_notional")
+        amt = abs(float(amt)) if amt is not None else abs(float(i.get("notional") or 0))
+        p = float(i.get("fill_px") or i.get("ref_px") or 0)
+        r = out.setdefault(i.get("coin"), {"qty": 0.0, "cost": 0.0, "n": 0})
+        r["n"] += 1
+        if i["kind"] == "建底仓":
+            if amt > 0 and p > 0:
+                r["qty"] += amt / p
+                r["cost"] += amt
+        elif i["kind"] == "减底仓":
+            avg = (r["cost"] / r["qty"]) if r["qty"] > 1e-12 else 0.0
+            if avg <= 0 or amt <= 0:
+                continue
+            q = min(r["qty"], amt / avg)
+            r["qty"] -= q
+            r["cost"] -= q * avg
+        else:                                              # 清底仓：归零
+            r["qty"], r["cost"] = 0.0, 0.0
+    for r in out.values():
+        r["avg"] = (r["cost"] / r["qty"]) if r["qty"] > 1e-12 else None
+    return out
+
+
 def perp_by_coin(items=None):
     """逐币永续净名义 + **开仓事实**（入场价 / 止损 / 入场 bar / 工单号）。
 
