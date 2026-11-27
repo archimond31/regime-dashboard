@@ -130,8 +130,24 @@ FAPI_HOSTS = ["https://fapi.binance.com", "https://fapi1.binance.com"]
 # 探测顺序 = 本机历史上真实出现过的端口顺序。加新端口就往后加，别删旧的。
 PROXY_PORTS = (7890, 10809, 7897, 10808, 1080, 8080)
 
-# 现货里这些不是「一个币」，不参与估值/对账
-SKIP_ASSET = {"USDT", "BUSD", "USDC", "FDUSD", "TUSD", "DAI", "LDUSDT"}
+# 现金类资产：**按 1:1 计价，要算进权益、算进"能不能下单"**，只是不当作「一个币」参与涨跌。
+#
+# 【2026-11-27 事故：这个集合原来叫 SKIP_ASSET，并且"跳过"发生在"识别 USDT"之前】
+#   `if a in SKIP_ASSET or qty == 0: continue` 排在最前，于是 USDT 永远走不到下面那个
+#   `if a == "USDT"` 分支 —— 那一段是**死代码**。账户里 953.84 U 现金被整段丢弃，
+#   `cash_usdt` 恒等于 0，`equity` 少了 42%。
+#
+#   更糟的是它被第二个错误盖住了：下游（包括我自己）看到「spot 里没有 USDT」就推断
+#   "余额是 0"，还振振有词地写了「USDT 为 0 时该键不会建」。两个错的互相印证，
+#   结论看起来完全自洽 —— 这就是为什么必须去交易所拉一次原始 balances 才能发现。
+#
+#   教训：**"没读到"和"读到了 0"是两件事，代码里必须分开表达。**
+#   现在现金类一起放在 CASH_LIKE 里显式计价，余额为 0 时也会留一条 qty=0 的记录。
+CASH_LIKE = {"USDT", "USDC", "BUSD", "FDUSD", "TUSD", "DAI", "LDUSDT"}
+
+# 现货里需要整段丢弃的资产。**目前是空的** —— 想加之前先问：它是钱吗？
+# 是钱就该进 CASH_LIKE（1:1），不是钱才有资格进这里。
+SKIP_ASSET = set()
 
 
 # ============================================================
@@ -387,20 +403,28 @@ def api_restrictions(creds):
 
 
 def spot_balances(creds):
-    """现货非零余额 + 估值。估值用公开行情，不需要额外权限。"""
+    """现货余额 + 估值。估值用公开行情，不需要额外权限。
+
+    **现金类（CASH_LIKE）永远建记录，哪怕是 0** —— 这样"没有这个键"才真的意味着
+    "没读到"，而不是"余额为零"。2026-11-27 的 953 U 事故就是把两者混成一件事造成的。
+    """
     _h, acc = request("spot", "/api/v3/account",
                       key=creds["key"], secret=creds["secret"])
     bal = {}
     for b in acc.get("balances", []):
         a = b["asset"]
         qty = float(b["free"]) + float(b["locked"])
-        if a in SKIP_ASSET or qty == 0:
+        if a in SKIP_ASSET:
             continue
-        if a == "USDT":
-            bal["USDT"] = {"qty": qty, "usd": qty, "px": 1.0}
+        if a in CASH_LIKE:
+            # 稳定币按 1:1 计。真要看偏离（脱锚）应该是另一个议题，
+            # 拿它当 1.0 至少不会像"丢掉整笔现金"那样错得离谱。
+            bal[a] = {"qty": qty, "usd": qty, "px": 1.0}
+            continue
+        if qty == 0:
             continue
         bal[a] = {"qty": qty, "usd": 0.0, "px": None}
-    coins = [a for a in bal if a != "USDT"]
+    coins = [a for a in bal if a not in CASH_LIKE]
     if coins:
         px = _prices(coins)
         for a in coins:
@@ -505,13 +529,15 @@ def snapshot(creds=None, write=True, quiet=False):
     """统一快照。**这是唯一对外的出口**，live_signals / ticket / 报表都读这个结构。
 
     返回：{
-      ts, spot_value, spot:{ASSET:{qty,px,usd}}, cash_usdt,
+      ts, spot_value, spot:{ASSET:{qty,px,usd}}, cash_usdt, cash_usd,
       perp:{wallet,upnl,avail,maint,pos:{COIN:{...}}}, perp_ok,
       equity, gross, net
     }
-    equity = 现货估值 + 合约钱包 + 合约浮盈
+    equity = 现货估值（**含现金**）+ 合约钱包 + 合约浮盈
       ← 不能用「现货 + 可用保证金」：合约的钱包余额已经包含被占用的保证金，
         再加一遍可用会把权益算大。
+    cash_usdt = USDT 数量；cash_usd = 全部现金类合计（USDT/USDC/…，按 1:1）。
+      判断"买得起吗"用 cash_usd —— 只有 USDT 那一个是 2026-11-27 少算 953 U 的老口径。
 
     `perp_ok=False`（只读现货的 key，或合约端点没权限）时合约那几项记 0，
     `equity` 只含现货并标 `equity_partial=True` —— **不要静默当成"合约没钱了"**，
@@ -528,15 +554,18 @@ def snapshot(creds=None, write=True, quiet=False):
         perp_ok, perp_err = False, str(e)
         perp = {"wallet": 0.0, "upnl": 0.0, "avail": 0.0, "maint": 0.0, "pos": {}}
     spot_value = sum(v["usd"] for v in spot.values())
-    cash = spot.get("USDT", {}).get("qty", 0.0)
+    cash_usdt = float(spot.get("USDT", {}).get("qty", 0.0))
+    cash_usd = sum(v["usd"] for k, v in spot.items() if k in CASH_LIKE)
     equity = spot_value + perp["wallet"] + perp["upnl"]
-    gross = sum(v["usd"] for k, v in spot.items() if k != "USDT")
+    # 毛/净敞口只数「币」，现金不是敞口（它的 beta 是 0）—— 但不能因此把现金从权益里也去掉。
+    gross = sum(v["usd"] for k, v in spot.items() if k not in CASH_LIKE)
     gross += sum(abs(p["notional"]) for p in perp["pos"].values())
-    net = sum(v["usd"] for k, v in spot.items() if k != "USDT")
+    net = sum(v["usd"] for k, v in spot.items() if k not in CASH_LIKE)
     net += sum(p["notional"] for p in perp["pos"].values())
     snap = {"ts": now_bj().strftime("%Y-%m-%d %H:%M:%S"),
             "ts_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "spot": spot, "cash_usdt": cash, "spot_value": spot_value,
+            "spot": spot, "cash_usdt": cash_usdt, "cash_usd": cash_usd,
+            "spot_value": spot_value,
             "perp": perp, "perp_ok": perp_ok, "perp_err": perp_err,
             "equity": equity, "equity_partial": not perp_ok,
             "gross": gross, "net": net,
@@ -553,8 +582,10 @@ def snapshot(creds=None, write=True, quiet=False):
         else:
             print(f"  权益 {equity:,.0f} U = **仅现货**（合约读不到，这是半个账户）")
             print(f"    合约端点失败：{perp_err}")
-        print(f"  现货 {len([k for k in snap['spot'] if k != 'USDT'])} 个币、"
-              f"现金 {cash:,.0f} U；合约 {len(perp['pos'])} 个持仓、"
+        print(f"  现货 {len([k for k in snap['spot'] if k not in CASH_LIKE])} 个币、"
+              f"现金 {cash_usd:,.0f} U"
+              f"{f'（USDT {cash_usdt:,.0f}）' if abs(cash_usd - cash_usdt) > 0.5 else ''}"
+              f"；合约 {len(perp['pos'])} 个持仓、"
               f"可用保证金 {perp['avail']:,.0f} U")
     return snap
 

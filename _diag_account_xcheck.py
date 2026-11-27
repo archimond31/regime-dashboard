@@ -118,8 +118,9 @@ def main():
           f"{'（**仅现货，合约读不到**）' if not perp_ok else ''}"
           f"　信号 bar {sig.get('bar4h')}")
     if perp_ok:
-        print(f"账户 = 现货 {snap['spot_value']:,.0f} + 合约钱包 "
-              f"{(snap.get('perp') or {}).get('wallet', 0):,.0f}"
+        print(f"账户 = 现货 {snap['spot_value']:,.0f}（其中现金 "
+              f"{snap.get('cash_usd', snap.get('cash_usdt', 0)):,.0f}）"
+              f" + 合约钱包 {(snap.get('perp') or {}).get('wallet', 0):,.0f}"
               f" + 浮盈 {(snap.get('perp') or {}).get('upnl', 0):+,.0f}")
     else:
         print(f"账户 = 现货 {snap['spot_value']:,.0f}（合约端点不可用："
@@ -181,7 +182,7 @@ def main():
     _watch = {o["c"] for o in sig["coins"] if o.get("watch")}
     _ext = dict(getattr(PC, "EXTERNAL_HOLDINGS", {}))
     extra = [(k, v["usd"]) for k, v in aspot.items()
-             if k != "USDT" and k not in _pool and v["usd"] >= 5.0]
+             if k not in BA.CASH_LIKE and k not in _pool and v["usd"] >= 5.0]
     extra += [(k, aspot[k]["usd"]) for k in _watch
               if k in aspot and aspot[k]["usd"] >= 5.0]
     if extra:

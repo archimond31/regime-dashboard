@@ -605,14 +605,15 @@ def perp_net(items=None):
     return {"net": net, "gross": gross, "n": n}
 
 
-def _cash_usdt(max_age_min=24 * 60):
-    """现货 USDT 余额（U）。读不到就返回 None —— **绝不在这里联网**。
+def _cash_usd(max_age_min=24 * 60):
+    """现货现金合计（U，含 USDT/USDC 等，按 1:1）。读不到返回 None —— **绝不在这里联网**。
 
     `read_snapshot` 只读本地快照，过期返回 None。这条限制是故意的：
     ticket.render 每次出邮件都要跑，让它自己去请求交易所，等于把邮件链绑在币安的可用性上。
 
-    取 `cash_usdt` 而不是 `spot["USDT"]`：USDT 余额为 0 时 `spot_balances` 根本不会建这个键，
-    自己去抠会把"余额是 0"和"没记这笔"混成一件事。
+    【2026-11-27 更正】这里原来读 `cash_usdt`，而 `spot_balances` 的 SKIP_ASSET 里含 USDT，
+    导致该字段恒为 0，还写了句「USDT 为 0 时该键不会建」来给 0 找理由 —— 账户里明明有
+    953.84 U。**别再从"键不存在"推断"余额为零"**，那是两件事，现在现金类永远建记录。
     """
     try:
         import binance_account as BA
@@ -621,7 +622,9 @@ def _cash_usdt(max_age_min=24 * 60):
         s = BA.read_snapshot(max_age_min=max_age_min)
         if not s or not s.get("perp_ok", True):
             return None
-        return float(s.get("cash_usdt") or 0.0)
+        if s.get("cash_usd") is not None:
+            return float(s["cash_usd"])
+        return float(s.get("cash_usdt") or 0.0)     # 兼容旧快照
     except Exception:                                        # noqa: BLE001
         return None
 
@@ -633,7 +636,7 @@ def render():
     if not op:
         # 没有待办的日子更要印现金：2026-11-27 就是在这种"看起来没事"的一天里
         # 发现现货 USDT = 0 的 —— 待买 274 U 一张也下不出去。放在这里，每天都会看到。
-        _c = _cash_usdt()
+        _c = _cash_usd()
         cash_line = (f'<div style="margin-top:6px;font-size:12px;color:'
                      f'{"#c62828" if _c is not None and _c < 1 else "#1b5e20"}">'
                      f'现货现金 {_c:,.0f} U'
@@ -751,7 +754,7 @@ def render():
     # 2026-11-27 实测：待买 274 U，现货 USDT 余额 **0** —— 那些单一张都下不出去，
     # 而页面读起来只是"还没做"。这是本项目最擅长的一类静默失败：数字看着精确、
     # 状态看着正常、执行永远不会发生。
-    cash = _cash_usdt()
+    cash = _cash_usd()
     cash_short = (cash is not None and cash + 1.0 < buy_sum)
     bar = (f'<div style="padding:7px 12px;background:#fffaf5;border-bottom:1px solid #f0d9d9;'
            f'font-size:12px;color:#5d4037">'

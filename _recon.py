@@ -131,8 +131,11 @@ def cex_view(cfg):
     except Exception as e:                                   # noqa: BLE001
         perp_ok, perp_err = False, str(e)
         cx = {"wallet": 0.0, "upnl": 0.0, "avail": 0.0, "maint": 0.0, "pos": {}}
-    cx["spot"] = {k: v for k, v in spot.items() if k != "USDT"}
+    cx["spot"] = {k: v for k, v in spot.items() if k not in BA.CASH_LIKE}
+    # 现金要一起算进 "Cash"。原来这里只取 USDT、且 spot_balances 把 USDT 丢了 →
+    # 恒为 0（2026-11-27 实测账户有 953.84 U）。现在用 cash_usd（全部现金类合计）。
     cx["cash_usdt"] = float(spot.get("USDT", {}).get("qty", 0.0))
+    cx["cash_usd"] = float(sum(v["usd"] for k, v in spot.items() if k in BA.CASH_LIKE))
     cx["spot_value"] = float(sum(v["usd"] for v in spot.values()))
     cx["perp_ok"] = perp_ok
     cx["perp_err"] = perp_err
@@ -179,7 +182,7 @@ def reconcile(lv, cx, cfg):
             "cap_stale": abs(sig_cap - PC.CAPITAL) > 0.5,
             "gross": sum(abs(r["actual"]) for r in rows),
             "net": sum(r["actual"] for r in rows),
-            "spot_value": cx["spot_value"], "cash": cx["cash_usdt"],
+            "spot_value": cx["spot_value"], "cash": cx.get("cash_usd", cx["cash_usdt"]),
             "wallet": cx["wallet"], "upnl": cx["upnl"], "avail": cx["avail"]}
 
 
