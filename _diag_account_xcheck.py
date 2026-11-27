@@ -50,32 +50,6 @@ def load_signal():
         return None
 
 
-def ledger_perp(items):
-    """逐币永续净名义，从 done 的台账推（与 ticket.perp_net 同口径，只是拆到币）。
-
-    不直接复用 `perp_net()`：它只返回全局汇总。这里要逐币，所以把同一段逻辑展开 ——
-    **展开就得保证判据一模一样**：只认 done、只看 开仓/平仓、平仓方向看 pos_side。
-    改 `perp_net` 的时候这里必须跟着改，否则两个"永续净额"会慢慢分叉。
-    """
-    out = {}
-    for i in items:
-        if i.get("status") != "done":
-            continue
-        if i.get("kind") not in ("开仓", "平仓", "止损临近", "即将到期"):
-            continue
-        amt = i.get("fill_notional")
-        amt = abs(float(amt)) if amt is not None else abs(float(i.get("notional") or 0))
-        if amt <= 0:
-            continue
-        c = i.get("coin")
-        if i.get("kind") == "开仓":
-            out[c] = out.get(c, 0.0) + (1 if i.get("side", 1) > 0 else -1) * amt
-        else:
-            ps = i.get("pos_side") or 0
-            out[c] = out.get(c, 0.0) - (1 if ps >= 0 else -1) * amt
-    return out
-
-
 def main():
     sig = load_signal()
     if sig is None:
@@ -108,7 +82,11 @@ def main():
         if o.get("state") == "DOWN":
             return 0.0
         return (o.get("base_held") or 0) * o.get("range_ratio", 1.0)
-    lperp = ledger_perp(TK.load()["items"])
+    # 逐币永续净额：**直接用 ticket.perp_by_coin()**，不再本地展开一份。
+    # 这里原来有一份 `ledger_perp()`，注释写着「改 net 时必须跟着改」—— 那正是
+    # 本项目第七次「同一件事两处各算一遍」的伏笔。2026-11-27 页面要按币印持仓，
+    # 同一个需求逼出了规范版，这边就改成调用它。
+    lperp = {k: v["net"] for k, v in TK.perp_by_coin().items()}
     aspot = snap.get("spot") or {}
     aperp = (snap.get("perp") or {}).get("pos") or {}
     perp_ok = bool(snap.get("perp_ok", True))

@@ -198,7 +198,24 @@ def main():
     force = "--force" in sys.argv
     digest_req = "--digest" in sys.argv
     sig = json.load(open(SIG, encoding="utf-8"))
-    holds = [o for o in sig["coins"] if o["pos"]]
+    # **分母取组合品种数（见 _subj_patrol），分子同样不能把观察币算进去。**
+    # 观察币的 `pos` 是策略推演出来的状态（PENDLE 11-25 起就有一笔模拟空单），
+    # 但它永远不会变成账户里的仓 —— 算进「4H 仓」等于凭空多一个。
+    # 2026-11-27 实测：主题说 6/11、页面说 5 个，差的就是 PENDLE。
+    holds = [o for o in sig["coins"] if o["pos"] and not o.get("watch")]
+    # 「已执行、模拟序列还没入库」的永续仓也要算进 4H 仓数（2026-11-27 XRP 141 U）。
+    # 不算的话主题说 4、页面说 5 —— 同一封信里两个数，读者只会怀疑都不准。
+    try:
+        _pnc = TK.perp_by_coin()
+        _have = {o["c"] for o in holds}
+        for _c, _v in _pnc.items():
+            if abs(_v.get("net") or 0) < 0.5 or _c in _have:
+                continue
+            _r = next((o for o in sig["coins"] if o["c"] == _c), None)
+            if _r is not None and not _r.get("watch"):
+                holds = holds + [_r]
+    except Exception:                                        # noqa: BLE001
+        pass
     errs = sig.get("errors") or []
     bj_hm = sig["asof_bj"][5:16]
 

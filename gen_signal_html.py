@@ -64,6 +64,28 @@ _URG = set(d.get("urgent") or [])
 urgent = [o for o in PORT_ROWS if o["c"] in _URG]
 holds = [o for o in PORT_ROWS if o["pos"]]
 blocked = [o for o in PORT_ROWS if o["gate_blocked"]]
+
+# ---- 台账里有、但模拟序列里还没有的永续仓 ----
+# 2026-11-27 用户问：「已执行的 XRP 合约持仓为什么记录里没有」。
+# 因为持仓表读的是 `pos` —— 它来自 `BT.signals()` 的**逐 bar 模拟**：入场那根如果
+# 恰好是最后一根，序列里还没生成这条记录（要等下一根 4H 收盘才入列）。
+# 于是账户里明明有 141 U 永续多，表里一行都没有。
+#
+# **这不是"少印一行"，是两个口径各说各话**：台账（事实）说永续 +141，
+# 模拟序列（策略书推演）说 XRP 空仓。只印一个，读者不知道自己在看哪一层。
+# 所以这里把台账里已执行、但 `pos` 为空的仓单独补一行，状态写明「已执行·待入库」。
+_PNC = TK.perp_by_coin()
+_LEDGER_ONLY = []
+for _c, _v in _PNC.items():
+    if abs(_v.get("net") or 0) < 0.5:
+        continue
+    if any(x["c"] == _c for x in holds):
+        continue                                   # 序列里已有，正常行会印
+    _row = next((x for x in COINS if x["c"] == _c), None)
+    if _row is None or _row.get("watch"):
+        continue
+    _LEDGER_ONLY.append((_row, _v))
+_HELD_N = len(holds) + len(_LEDGER_ONLY)
 errs = d.get("errors") or []
 
 UP, DN, BD, TX, MU = "#c62828", "#2e7d32", "#e0e0e0", "#1a1a1a", "#757575"
@@ -80,6 +102,20 @@ def px(v):
     if a >= 1:
         return f"{v:.4f}"
     return f"{v:.5f}"
+
+
+def _bj(bar):
+    """台账里的 `bar` 是 4H 收盘的 **UTC** 时刻（如 2026-11-27 08:00），页面统一显示北京时间。
+
+    与 `live_signals` 里 `pos.entry_bj` 的口径一致：看到 16:00 能直接对上自己那根 4H。
+    """
+    if not bar:
+        return "—"
+    try:
+        return (_dt.datetime.strptime(bar, "%Y-%m-%d %H:%M")
+                + _dt.timedelta(hours=8)).strftime("%m-%d %H:%M")
+    except Exception:                                        # noqa: BLE001
+        return bar
 
 
 def pct(v, sign=False):
@@ -115,7 +151,7 @@ else:
     action_block = ""
 
 # ---------- 持仓表 ----------
-if holds:
+if holds or _LEDGER_ONLY:
     hrows = ""
     for o in holds:
         p = o["pos"]
@@ -144,9 +180,41 @@ if holds:
                 ('<span style="color:#6a1b9a">纸面</span>'
                  if not o.get("exec", True) else "持有")))
             + '</td></tr>')
+    # 台账已执行、模拟序列还没入库的那几笔（见上方 _LEDGER_ONLY 注释）。
+    # 七列里「已持 / 剩兜底」两个数**不知道就是不知道**：序列没入库就没有根数，
+    # 编一个出来比留空更糟 —— 那是拿"看起来精确"掩盖"没算"。
+    for _o, _v in _LEDGER_ONLY:
+        _sgn = 1 if (_v.get("net") or 0) > 0 else -1
+        _rc, _rt = (UP, "多") if _sgn > 0 else (DN, "空")
+        _e, _st = _v.get("entry"), _v.get("stop")
+        _cur = _o.get("px") or 0
+        _ur = (_sgn * (_cur - _e) / (_e - _st)
+               if (_e and _st and abs(_e - _st) > 1e-12) else None)
+        _ds = (abs(_cur - _st) / _cur * 100) if (_st and _cur) else None
+        hrows += (
+            f'<tr style="background:#fcf7ff">'
+            f'<td style="padding:8px 9px;border-bottom:1px solid {BD};font-size:13px"><b>{_o["c"]}</b></td>'
+            f'<td style="padding:8px 9px;border-bottom:1px solid {BD};font-size:13px;color:{_rc}">{_rt}</td>'
+            f'<td style="padding:8px 9px;border-bottom:1px solid {BD};font-size:13px;text-align:right">'
+            f'{px(_e) if _e else "—"}</td>'
+            f'<td style="padding:8px 9px;border-bottom:1px solid {BD};font-size:13px;text-align:right;color:{MU};white-space:nowrap">'
+            f'{_bj(_v.get("bar"))}</td>'
+            f'<td style="padding:8px 9px;border-bottom:1px solid {BD};font-size:13px;text-align:right">{px(_cur)}</td>'
+            f'<td style="padding:8px 9px;border-bottom:1px solid {BD};font-size:13px;text-align:right;'
+            f'color:{MU}">{f"{_ur:+.2f}R" if _ur is not None else "—"}</td>'
+            f'<td style="padding:8px 9px;border-bottom:1px solid {BD};font-size:13px;text-align:right">'
+            f'{px(_st) if _st else "—"}</td>'
+            f'<td style="padding:8px 9px;border-bottom:1px solid {BD};font-size:13px;text-align:right;'
+            f'color:{MU}">{f"{_ds:.2f}%" if _ds is not None else "—"}</td>'
+            f'<td style="padding:8px 9px;border-bottom:1px solid {BD};font-size:13px;text-align:right;color:{MU}">—</td>'
+            f'<td style="padding:8px 9px;border-bottom:1px solid {BD};font-size:13px;text-align:right;color:{MU}">—</td>'
+            f'<td style="padding:8px 9px;border-bottom:1px solid {BD};font-size:13px;text-align:center">'
+            f'<span style="color:#6a1b9a" title="台账里已执行（工单 done）；模拟序列要等下一根 4H 收盘'
+            f'才把这笔并入，届时本行会变成正常行、根数也会算出来">已执行·待入库</span>'
+            f'</td></tr>')
     _paper_n = sum(1 for o in holds if not o.get("exec", True))
     _unop_n = sum(1 for o in holds if o.get("paper_why") == "no_pos")
-    if _unop_n and _unop_n == len(holds):
+    if _unop_n and _unop_n == _HELD_N:
         _ptxt = " · 全部未建仓（策略书在场，账户没建过）"
     elif _unop_n:
         _ptxt = f" · {_unop_n} 个未建仓"
@@ -154,7 +222,9 @@ if holds:
         _ptxt = f" · {_paper_n} 个纸面，本账户不下单"
     else:
         _ptxt = ""
-    _htitle = f'当前持仓（{len(holds)} 个{_ptxt}）'
+    if _LEDGER_ONLY:
+        _ptxt += f" · {len(_LEDGER_ONLY)} 个已执行待入库"
+    _htitle = f'当前持仓（{_HELD_N} 个{_ptxt}）'
     hold_block = (
         f'<h2 style="font-size:15px;margin:26px 0 10px;color:{TX}">{_htitle}</h2>'
         f'<table style="width:100%;border-collapse:collapse;font-size:13px">'
@@ -165,6 +235,13 @@ if holds:
         f'<div style="font-size:12px;color:{MU};margin-top:8px;line-height:1.8">'
         f'「入场时间」为北京时间（UTC+8），即那根 4H 的收盘时刻——不是下单时刻。'
         f'「剩余兜底」= 距满 {120} 根 4H 强制平仓还剩多少根。到 0 就按收盘价平。</div>'
+        + (f'<div style="font-size:12px;color:#6a1b9a;margin-top:4px;line-height:1.8">'
+           f'<b>「已执行·待入库」= 账户里真有这笔仓，但模拟序列还没收它进去。</b>'
+           f'持仓表的主体读的是「逐 bar 模拟出来的在场仓位」，而入场那根如果正是最新一根，'
+           f'序列要等下一根 4H 收盘才会生成记录 —— 这中间的几小时，仓是真的、表里却看不见。'
+           f'所以这一行改读<b>工单台账</b>：金额、方向、入场价、止损都来自已结算的工单，'
+           f'「已持 / 剩兜底」两列留「—」是因为序列没入库、根数算不出来（不猜）。</div>'
+           if _LEDGER_ONLY else '')
         + (f'<div style="font-size:12px;color:#6a1b9a;margin-top:4px;line-height:1.8">'
            f'<b>「未建仓」= 策略书里在场、账户从没建过这笔</b>：这几个空头在系统上线前'
            f'（11-09）就入场了，当时的价距现在已远，止损位置失去意义，没有追。'
@@ -492,7 +569,7 @@ kpis = [("本金", f"{_cap:,.0f} U", TX),
         # 写「含做空·纸面」而不是「纯现货」——策略仍算空头，只是不发单，
         # 这两件事对「该期待什么收益」的影响完全不同。
         ("模式", MODE_SHORT, "#1565c0"),
-        ("4H 仓", f"{len(holds)} / {len(PORT_ROWS)}", TX),
+        ("4H 仓", f"{_HELD_N} / {len(PORT_ROWS)}", TX),
         ("待执行工单", f"{_open_n} 张", UP if _open_n else TX),
         ("闸门拦截", f"{len(blocked)}", "#ef6c00" if blocked else TX),
         ("最接近触发", f'{nearest["c"]} {abs(nearest["need"]):.2f}%' if nearest else "—", TX)]
@@ -578,4 +655,5 @@ border-radius:8px;padding:12px 14px">
 </div></body></html>"""
 
 open(OUT, "w", encoding="utf-8").write(html)
-print(f"已写入 {OUT}（{len(html)/1024:.0f} KB）  需动作 {len(urgent)} 个、持仓 {len(holds)} 个")
+print(f"已写入 {OUT}（{len(html)/1024:.0f} KB）  需动作 {len(urgent)} 个、"
+      f"持仓 {_HELD_N} 个（含 {len(_LEDGER_ONLY)} 个已执行待入库）")

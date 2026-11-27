@@ -560,6 +560,51 @@ def _cur_sig():
         return {}, PC.CAPITAL, {}
 
 
+def perp_by_coin(items=None):
+    """逐币永续净名义 + **开仓事实**（入场价 / 止损 / 入场 bar / 工单号）。
+
+    为什么要逐币：`perp_net()` 只给全局汇总，而页面上的「当前持仓」表是按币一行的。
+    2026-11-27 用户问「已执行的 XRP 合约持仓为什么记录里没有」—— 因为那张表读的是
+    `live_signals` 的 `pos`，而 `pos` 来自**回测逐 bar 模拟**：入场那根如果就是最后一根，
+    序列里还没有它的记录（要等下一根收盘才生成）。于是账户里明明有 141 U，表里没有。
+
+    **这不是"信号正确、显示少一行"，而是两个口径各说各话**：
+    台账（事实）说永续 +141，模拟序列（策略书的推演）说 XRP 空仓。两个都印，读者才知道该信谁。
+    这也正是 `_diag_account_xcheck` 里同一段逻辑被展开过一次的地方 —— 现在只留这一份。
+
+    只认 status=done；金额优先 fill_notional，没有才退回 notional（建议额）。
+    """
+    items = load()["items"] if items is None else items
+    out = {}
+    for i in items:
+        if i.get("status") != "done":
+            continue
+        if i.get("kind") not in ("开仓", "平仓", "止损临近", "即将到期"):
+            continue
+        amt = i.get("fill_notional")
+        amt = abs(float(amt)) if amt is not None else abs(float(i.get("notional") or 0))
+        if amt <= 0:
+            continue
+        c = i.get("coin")
+        r = out.setdefault(c, {"net": 0.0, "entry": None, "stop": None,
+                               "bar": None, "id": None, "n": 0})
+        r["n"] += 1
+        if i.get("kind") == "开仓":
+            sgn = 1 if i.get("side", 1) > 0 else -1
+            r["net"] += sgn * amt
+            # 入场事实取**最后一笔**开仓单：分批建仓时它是最近那次的成本，
+            # 比"第一笔"更接近当前持仓的边际成本（且不会因为老数据缺失而空着）。
+            r["entry"] = float(i.get("fill_px") or i.get("ref_px") or 0) or None
+            r["stop"] = float(i.get("stop") or 0) or None
+            r["bar"] = i.get("bar")
+            r["id"] = i.get("id")
+            r["side"] = sgn
+        else:
+            ps = i.get("pos_side") or 0
+            r["net"] -= (1 if ps >= 0 else -1) * amt
+    return out
+
+
 def perp_net(items=None):
     """永续层的净名义（U，正=净多 / 负=净空）+ 毛 + 笔数。**从已执行记录推，不猜。**
 
@@ -576,33 +621,10 @@ def perp_net(items=None):
     这里算的是**名义敞口**，不是钱。合约账户里那 300 U 余额（保证金 + 闲置）不在
     任何地方记录 —— 权益要自己盯着交易所。名义能算，是因为台账里有金额有方向。
     """
-    items = load()["items"] if items is None else items
-    net = gross = 0.0
-    n = 0
-    for i in items:
-        if i.get("status") != "done":
-            continue
-        if i.get("kind") not in ("开仓", "平仓", "止损临近", "即将到期"):
-            continue
-        amt = i.get("fill_notional")
-        amt = abs(float(amt)) if amt is not None else abs(float(i.get("notional") or 0))
-        if amt <= 0:
-            continue
-        sgn = 1.0 if i.get("kind") == "开仓" else -1.0
-        # 开仓带方向（side<0 为空头）；平仓的方向是「减掉原来那一边」，
-        # 所以减号加回原方向 —— 台账里平仓单的 side 已经是反向的，
-        # 直接乘 side 会把「平空」算成「加多」。
-        if i.get("kind") == "开仓":
-            net += sgn * (1 if i.get("side", 1) > 0 else -1) * amt
-            gross += amt
-            n += 1
-        else:
-            # 平仓：方向由 pos_side 给出（平多也是卖，不能看 side）
-            ps = i.get("pos_side") or 0
-            net -= (1 if ps >= 0 else -1) * amt
-            gross = max(0.0, gross - amt)
-            n += 1
-    return {"net": net, "gross": gross, "n": n}
+    m = perp_by_coin(items)
+    net = sum(v["net"] for v in m.values())
+    gross = sum(abs(v["net"]) for v in m.values())
+    return {"net": net, "gross": gross, "n": sum(v["n"] for v in m.values())}
 
 
 def _cash_usd(max_age_min=24 * 60):
