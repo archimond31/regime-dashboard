@@ -605,14 +605,43 @@ def perp_net(items=None):
     return {"net": net, "gross": gross, "n": n}
 
 
+def _cash_usdt(max_age_min=24 * 60):
+    """现货 USDT 余额（U）。读不到就返回 None —— **绝不在这里联网**。
+
+    `read_snapshot` 只读本地快照，过期返回 None。这条限制是故意的：
+    ticket.render 每次出邮件都要跑，让它自己去请求交易所，等于把邮件链绑在币安的可用性上。
+
+    取 `cash_usdt` 而不是 `spot["USDT"]`：USDT 余额为 0 时 `spot_balances` 根本不会建这个键，
+    自己去抠会把"余额是 0"和"没记这笔"混成一件事。
+    """
+    try:
+        import binance_account as BA
+        if not BA.enabled():
+            return None
+        s = BA.read_snapshot(max_age_min=max_age_min)
+        if not s or not s.get("perp_ok", True):
+            return None
+        return float(s.get("cash_usdt") or 0.0)
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
 def render():
     """给邮件正文用的工单区 HTML（内联样式 + table，和 gen_signal_html 同规矩）。"""
     d = load()
     op = sorted(_open_items(d), key=lambda i: (-expired(i), i["id"]))
     if not op:
+        # 没有待办的日子更要印现金：2026-11-27 就是在这种"看起来没事"的一天里
+        # 发现现货 USDT = 0 的 —— 待买 274 U 一张也下不出去。放在这里，每天都会看到。
+        _c = _cash_usdt()
+        cash_line = (f'<div style="margin-top:6px;font-size:12px;color:'
+                     f'{"#c62828" if _c is not None and _c < 1 else "#1b5e20"}">'
+                     f'现货现金 {_c:,.0f} U'
+                     f'{"（为零：任何买入都执行不了，只能先卖）" if _c is not None and _c < 1 else ""}'
+                     f'</div>' if _c is not None else '')
         return ('<div style="border:1px solid #c8e6c9;background:#f1f8f4;border-radius:8px;'
                 'padding:12px 14px;margin:18px 0;font-size:13px;color:#1b5e20">'
-                '<b>没有待执行工单。</b>上一批动作都已结算。</div>')
+                '<b>没有待执行工单。</b>上一批动作都已结算。' + cash_line + '</div>')
     CUR, SIG_CAP, SPOT = _cur_sig()
 
     rows = ""
@@ -722,19 +751,7 @@ def render():
     # 2026-11-27 实测：待买 274 U，现货 USDT 余额 **0** —— 那些单一张都下不出去，
     # 而页面读起来只是"还没做"。这是本项目最擅长的一类静默失败：数字看着精确、
     # 状态看着正常、执行永远不会发生。
-    # 只在有快照时判（read_snapshot 绝不联网，过期 24h 就返回 None）——
-    # 读不到就什么都不说，不猜。
-    # 现金取 `cash_usdt`（binance_account 已经算好：USDT 余额为 0 时该键不在 spot 里，
-    # 所以别自己去 spot["USDT"] 里抠，那会把"没有余额"和"没记这笔"混成一件事）。
-    cash = None
-    try:
-        import binance_account as _BA
-        if _BA.enabled():
-            _s = _BA.read_snapshot(max_age_min=24 * 60)
-            if _s and _s.get("perp_ok", True):
-                cash = float(_s.get("cash_usdt") or 0.0)
-    except Exception:                                        # noqa: BLE001
-        cash = None
+    cash = _cash_usdt()
     cash_short = (cash is not None and cash + 1.0 < buy_sum)
     bar = (f'<div style="padding:7px 12px;background:#fffaf5;border-bottom:1px solid #f0d9d9;'
            f'font-size:12px;color:#5d4037">'
