@@ -718,6 +718,24 @@ def render():
     net_r = (sum(SPOT.values()) / PC.CAPITAL) if PC.CAPITAL else 0.0
     net_all = ((sum(SPOT.values()) + PN["net"]) / PC.CAPITAL) if PC.CAPITAL else 0.0
     stale_cap = (SIG_CAP and abs(SIG_CAP - PC.CAPITAL) > 1.0)
+    # 「待买 N U」是**要花的钱**，而账户里到底有没有这笔钱是两回事。
+    # 2026-11-27 实测：待买 274 U，现货 USDT 余额 **0** —— 那些单一张都下不出去，
+    # 而页面读起来只是"还没做"。这是本项目最擅长的一类静默失败：数字看着精确、
+    # 状态看着正常、执行永远不会发生。
+    # 只在有快照时判（read_snapshot 绝不联网，过期 24h 就返回 None）——
+    # 读不到就什么都不说，不猜。
+    # 现金取 `cash_usdt`（binance_account 已经算好：USDT 余额为 0 时该键不在 spot 里，
+    # 所以别自己去 spot["USDT"] 里抠，那会把"没有余额"和"没记这笔"混成一件事）。
+    cash = None
+    try:
+        import binance_account as _BA
+        if _BA.enabled():
+            _s = _BA.read_snapshot(max_age_min=24 * 60)
+            if _s and _s.get("perp_ok", True):
+                cash = float(_s.get("cash_usdt") or 0.0)
+    except Exception:                                        # noqa: BLE001
+        cash = None
+    cash_short = (cash is not None and cash + 1.0 < buy_sum)
     bar = (f'<div style="padding:7px 12px;background:#fffaf5;border-bottom:1px solid #f0d9d9;'
            f'font-size:12px;color:#5d4037">'
            f'本金 <b style="font-size:13px">{PC.CAPITAL:,.0f} U</b>'
@@ -730,6 +748,10 @@ def render():
            + (f'<br>实盘合计敞口 <b>{sum(SPOT.values()) + PN["net"]:,.0f} U</b>'
               f'（净 {net_all:+.2f}×）' if PN["n"] else '')
            + f'<br>待买 <b>{buy_sum:,.0f} U</b> / 待卖 <b>{sell_sum:,.0f} U</b>'
+           + (f'　｜　现货现金 <b>{cash:,.0f} U</b>' if cash is not None else '')
+           + (f'　<span style="color:#c62828;font-weight:600">⚠ 现金只有 {cash:,.0f} U，'
+              f'比待买少 {buy_sum - cash:,.0f} U —— 这些单下不出去，'
+              f'不是"还没做"</span>' if cash_short else '')
            + (f'　<span style="color:#ef6c00">⚠ {stale_n} 张单的原金额已过时，表中已按现口径换算</span>'
               if stale_n else '')
            + (f'　<span style="color:#7b1fa2">⚠ 信号文件本金 {SIG_CAP:,.0f} U 与本配置不一致</span>'

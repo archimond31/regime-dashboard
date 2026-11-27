@@ -87,6 +87,7 @@ def main():
         return 1
 
     import live_signals as LS
+    import portfolio_config as PC
     import ticket as TK
 
     rows = [o for o in sig["coins"] if not o.get("watch")]
@@ -131,8 +132,9 @@ def main():
           + pad("台账", 9) + pad("推定", 6) + pad("账户实测", 11)
           + pad("台账−账户", 11) + pad("台账−目标", 11) + pad("账户−目标", 11))
     print("-" * 104)
-    tot = {"tgt": 0.0, "led": 0.0, "acct": 0.0, "dl": 0.0}
+    tot = {"tgt": 0.0, "led": 0.0, "acct": 0.0, "dl": 0.0, "ext": 0.0}
     moved, orphan = [], []
+    trusted = getattr(PC, "LEDGER_TRUSTED", {})
     for o in rows:
         c = o["c"]
         t = spot_target(o)
@@ -145,8 +147,14 @@ def main():
             orphan.append((c, a))
         flag = ""
         if abs(a - l) > max(20.0, 0.10 * max(a, l)):
-            flag = " ←"
-            moved.append((c, l, a))
+            if c in trusted:
+                # 台账可信白名单：差额是真的，但它是**策略外**的历史持仓，不是错。
+                # 记进 tot["ext"]，让下面能算出"策略内账户 = 账户 − 策略外"。
+                flag = " ← 台账可信（差额属策略外）"
+                tot["ext"] += max(0.0, a - l)
+            else:
+                flag = " ←"
+                moved.append((c, l, a))
         print(pad(c, 8, False) + pad(o.get("state", ""), 8, False)
               + pad(f"{t:,.0f}", 9) + pad(f"{l:,.0f}", 9)
               + pad("是" if c in est else "—", 6) + pad(f"{a:,.0f}", 11)
@@ -158,6 +166,10 @@ def main():
           + pad(f"{tot['led'] - tot['acct']:+,.0f}", 11)
           + pad(f"{tot['led'] - tot['tgt']:+,.0f}", 11)
           + pad(f"{tot['acct'] - tot['tgt']:+,.0f}", 11))
+    if tot["ext"] > 0.5:
+        print(f"  其中策略外 {tot['ext']:,.0f} U（见 LEDGER_TRUSTED）→ "
+              f"**策略内账户 {tot['acct'] - tot['ext']:,.0f} U**，"
+              f"台账 {tot['led']:,.0f} U")
 
     # ---------------- 【1b】账户有、但不在策略范围里的资产 ----------------
     # 这一段是 2026-11-27 真实账户第一次拉下来才发现的缺口：
@@ -167,6 +179,7 @@ def main():
     # 而且消失得毫无提示。**对账表最不该做的事就是选择性失明。**
     _pool = {o["c"] for o in sig["coins"]}
     _watch = {o["c"] for o in sig["coins"] if o.get("watch")}
+    _ext = dict(getattr(PC, "EXTERNAL_HOLDINGS", {}))
     extra = [(k, v["usd"]) for k, v in aspot.items()
              if k != "USDT" and k not in _pool and v["usd"] >= 5.0]
     extra += [(k, aspot[k]["usd"]) for k in _watch
@@ -174,15 +187,26 @@ def main():
     if extra:
         print("\n【1b】账户持有，但不在策略币池里（上面那张表看不见它们）")
         print("-" * 104)
+        unreg = []
         for c, u in sorted(extra, key=lambda x: -x[1]):
-            tag = ("观察名单（策略明确不持仓）" if c in _watch else "不在币池")
+            tag = _ext.get(c)
+            if tag:
+                tag = "策略外·已登记｜" + tag.split("｜", 1)[-1]
+            elif c in _watch:
+                tag = "观察名单（策略明确不持仓）— **未登记进 EXTERNAL_HOLDINGS**"
+                unreg.append(c)
+            else:
+                tag = "不在币池 — **未登记进 EXTERNAL_HOLDINGS，需决定归属**"
+                unreg.append(c)
             print(f"  {c:8} {u:>9,.0f} U   {tag}")
         print("-" * 104)
         print(f"  合计 {sum(u for _, u in extra):,.0f} U　"
               f"占现货 {sum(u for _, u in extra) / max(snap['spot_value'], 1) * 100:.0f}%")
-        print("  → 这些钱不归策略管，也就没有「目标」。要把它从敞口统计里剔掉，")
-        print("    否则总敞口、权益、CAPITAL 全部偏高。若其中某个其实该被管理，")
-        print("    那是币池错了，不是账户错了。")
+        if unreg:
+            print(f"  ⚠ {', '.join(unreg)} 还没登记。登记位置：portfolio_config.EXTERNAL_HOLDINGS")
+            print("    不登记也能跑，但下一个人看到它时会重新猜一次「这是漏记还是策略外」。")
+        print("  → 这些钱不归策略管，也就没有「目标」。**不进敞口、不进 CAPITAL 分母**；")
+        print("    若其中某个其实该被管理，那是币池错了，不是账户错了（别 adopt 了事）。")
 
     # ---------------- 【2】永续层 ----------------
     print("\n【2】永续层（目标 = target − 现货目标）")
@@ -243,6 +267,11 @@ def main():
               "可以放心把 spot_held 切到实测，数字不会跳。")
     print(f"  现货合计：台账 {tot['led']:,.0f} vs 账户 {tot['acct']:,.0f}"
           f"（差 {tot['led'] - tot['acct']:+,.0f} U）")
+    if tot["ext"] > 0.5:
+        _in = tot["acct"] - tot["ext"]
+        print(f"  但账户里有 {tot['ext']:,.0f} U 属策略外（LEDGER_TRUSTED），"
+              f"真正的对照是 台账 {tot['led']:,.0f} vs 策略内账户 {_in:,.0f}"
+              f"（差 {tot['led'] - _in:+,.0f} U，{(tot['led'] / _in - 1) * 100:+.0f}%）")
     if orphan:
         print("  账户有现货、台账与目标都没有（疑似漏记或手动买入）：")
         for c, a in orphan:
