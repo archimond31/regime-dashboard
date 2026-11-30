@@ -119,7 +119,7 @@ def _subj_action(new_items, bj_hm):
         amt = TK._disp_amount(i, CUR)[0]
         parts.append(f'{i["coin"]} {sgn}{amt:,.0f}U')
     tail = f' 等{len(new_items)}个' if len(new_items) > 3 else ""
-    hard = any(i["kind"] == "开仓" for i in new_items)
+    hard = any(i["kind"] in ("开仓", "开空头底仓") for i in new_items)
     return f'【执行{"·急" if hard else ""}】' + " · ".join(parts) + tail + f' | {bj_hm}'
 
 
@@ -206,7 +206,9 @@ def main():
     # 「已执行、模拟序列还没入库」的永续仓也要算进 4H 仓数（2026-11-27 XRP 141 U）。
     # 不算的话主题说 4、页面说 5 —— 同一封信里两个数，读者只会怀疑都不准。
     try:
-        _pnc = TK.perp_by_coin()
+        # 账户口径：台账 done 推出来的仓，账户可能已止损平掉、平仓工单没 done
+        # （2026-11-30 LINK/XRP）。用 _real 版本，和页面持仓表同一个口径。
+        _pnc = TK.perp_by_coin_real()
         _have = {o["c"] for o in holds}
         for _c, _v in _pnc.items():
             if abs(_v.get("net") or 0) < 0.5 or _c in _have:

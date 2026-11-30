@@ -335,3 +335,12 @@ holding_*.png
 # 只读对账 + 资金日报（P0 的地基）。2026-11-27 接上现货层，并改走 DPAPI 密文凭据。
 !_recon.py
 !deploy/set_key.cmd
+
+# 空头底仓的回归检查（2026-11-30）：drop 断供兜底、冷启动不追旧段、
+# 止损后不再标持仓（账户快照 override 台账）。三个脚本各自守一条规则，
+# 不入库则下次 clone 后这些修正无法复核。
+!_verify_short_base_drop.py
+!_verify_short_base_flat.py
+!_verify_cold_skip.py
+# 已止损幽灵仓过滤（2026-11-30）：台账 done 推的仓 vs 账户实际持仓口径。
+!_verify_perp_real.py

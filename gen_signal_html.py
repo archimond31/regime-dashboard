@@ -74,7 +74,10 @@ blocked = [o for o in PORT_ROWS if o["gate_blocked"]]
 # **这不是"少印一行"，是两个口径各说各话**：台账（事实）说永续 +141，
 # 模拟序列（策略书推演）说 XRP 空仓。只印一个，读者不知道自己在看哪一层。
 # 所以这里把台账里已执行、但 `pos` 为空的仓单独补一行，状态写明「已执行·待入库」。
-_PNC = TK.perp_by_coin()
+# 2026-11-30：改用账户口径 `perp_by_coin_real()` —— 台账 done 推出来的仓，账户可能
+# 已经止损平掉了（LINK/XRP 11-27 那两笔），平仓工单没 done 就会在这里留一行幽灵持仓。
+# 账户快照读不到时它降级回纯台账（与历史行为一致）；读到空集才真正过滤。
+_PNC = TK.perp_by_coin_real()
 _LEDGER_ONLY = []
 for _c, _v in _PNC.items():
     if abs(_v.get("net") or 0) < 0.5:
@@ -478,7 +481,17 @@ rows = ""
 for o in PORT_ROWS:
     st = o["state"]
     g = o["gate"]
-    if o["pos"]:
+    if o["action"] in ("开空头底仓", "平空头底仓"):
+        # 空头底仓（S15）是独立于突破层的一笔永续空头，动作要单独显示，
+        # 不能被下面 `o["pos"]`（突破层的持仓）盖成「持有」。
+        act = o["action"]
+        ac = UP if act == "开空头底仓" else DN
+        if not o.get("exec", True):
+            act = f"{act}·纸面"
+        if o.get("settled"):
+            act, ac = "已执行", "#2e7d32"
+        trig, tcol = "—", MU
+    elif o["pos"]:
         # 空头仓在策略书里在场、账户没建过时标「未建仓」；账户整体不做空时标「纸面」。
         # 不标出来，这个「持有」看着就像账户里真有一笔钱在动。
         if not o.get("exec", True):
@@ -491,7 +504,8 @@ for o in PORT_ROWS:
         act = o["action"]
         ac = {"开仓": UP, "闸门拦截": "#ef6c00", "空仓": MU,
               "建底仓": "#1565c0", "减底仓": "#e65100",
-              "清底仓": "#d84315"}.get(act, MU)
+              "清底仓": "#d84315", "开空头底仓": UP,
+              "平空头底仓": DN}.get(act, MU)
         if not o.get("exec", True):
             act = f"{act}·未建仓" if o.get("paper_why") == "no_pos" else f"{act}·纸面"
         # 这一段动作的工单已经执行过了。信号本身还是「开仓」（策略书照算），
@@ -520,6 +534,10 @@ for o in PORT_ROWS:
     _lock = o.get("blood_locked")
     st_tail = ('<div style="font-size:10px;color:#d32f2f;margin-top:2px;line-height:1.2">'
                '⚠ 初始化<br>不可纠错</div>' if _lock else "")
+    if o.get("short_base_cold"):
+        # 空头底仓（S15）的段起点落在历史里、冷启动不追：只标不追，不告警。
+        st_tail += ('<div style="font-size:10px;color:#757575;margin-top:2px;'
+                    'line-height:1.2">空头底仓<br>段已过·不追</div>')
     # RANGE 段的「来路」：2026-11-20 盘后起 UP→1.0 / DOWN→0.5，
     # 即来自 DOWN 的震荡期只留半底仓，这里会标出比例。
     # 保留 _rr<=0 分支作防御：将来若把 DOWN 调回 0，面板会自动恢复红标。
@@ -558,7 +576,7 @@ for o in PORT_ROWS:
         f'<td style="padding:7px 9px;border-bottom:1px solid {BD};font-size:13px;text-align:right;'
         f'color:{tcol};font-weight:600">{trig}</td>'
         f'<td style="padding:7px 9px;border-bottom:1px solid {BD};font-size:13px;text-align:center;'
-        f'color:{ac};font-weight:{"600" if act in ("开仓", "闸门拦截") else "400"}">{act}</td></tr>')
+        f'color:{ac};font-weight:{"600" if act in ("开仓", "闸门拦截", "开空头底仓") else "400"}">{act}</td></tr>')
 
 all_block = (
     f'<h2 style="font-size:15px;margin:26px 0 10px;color:{TX}">组合 {len(PORT_ROWS)} 个品种</h2>'

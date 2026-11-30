@@ -50,14 +50,18 @@ TTL = {
     "清底仓": 24,     # 日线级，无硬时效，只防「忘了」
     "建底仓": 24,
     "减底仓": 24,     # 同上。语义是「目标变小了，卖掉多出来的那部分」
+    "开空头底仓": 6,  # 入场价锚定止损（1.5ATR），时效同开仓 —— 拖久入场价就漂了
+    "平空头底仓": 8,  # 平仓类，同平仓
 }
 LAB = {"开仓": "开仓", "平仓": "平仓", "止损临近": "止损临近",
        "即将到期": "即将到期", "清底仓": "清底仓（现货卖出·全部）",
        "建底仓": "建底仓（现货买入）",
-       "减底仓": "减底仓（现货卖出·部分）"}
+       "减底仓": "减底仓（现货卖出·部分）",
+       "开空头底仓": "开空头底仓（永续做空·1.0×）",
+       "平空头底仓": "平空头底仓（永续买回）"}
 COLOR = {"开仓": "#c62828", "平仓": "#2e7d32", "止损临近": "#ef6c00",
          "即将到期": "#6a1b9a", "清底仓": "#d84315", "建底仓": "#1565c0",
-         "减底仓": "#e65100"}
+         "减底仓": "#e65100", "开空头底仓": "#c62828", "平空头底仓": "#2e7d32"}
 BAR_FMT = "%Y-%m-%d %H:%M"
 ATR_K = 1.5      # 与 bt_skeleton.ATR_K 一致：止损 = 入场 ∓ 1.5×ATR(14)
 # 当前模式，印在邮件资金条上 —— 「这封邮件按什么口径算的」是会变的，
@@ -111,6 +115,26 @@ def _opened_amount(coin):
     return None
 
 
+def _opened_short_base_amount(coin):
+    """该币最近一张**已执行**「开空头底仓」单的金额。平空头底仓按它回推。
+
+    与 `_opened_amount`（突破层的开仓）分开：空头底仓是独立的一笔永续空头，
+    有自己的金额口径（1.0× base_full，不是 0.5× add）。混用会让平仓金额错一半。
+    """
+    try:
+        d = load()
+    except Exception:
+        return None
+    for i in reversed(d.get("items", [])):
+        if i.get("coin") == coin and i.get("kind") == "开空头底仓" \
+                and i.get("status") == "done":
+            amt = i.get("fill_notional")
+            amt = abs(float(amt)) if amt is not None else abs(float(i.get("notional") or 0))
+            if amt > 0:
+                return amt
+    return None
+
+
 def _notional(o):
     """这张工单要动的名义金额（U）。**这是「这一单要交易多少」，不是「这个币该有多少」。**
 
@@ -127,6 +151,16 @@ def _notional(o):
     """
     w = PC.WEIGHTS.get(o["c"], 0.0)
     a = o["action"]
+    if a == "开空头底仓":
+        # 空头底仓 1.0×，走永续（空头无现货可借）。金额 = base_full（已含 scale，
+        # DOWN 时底仓闸门恒 1.0，不再打折）。
+        return round(o.get("base_full") or 0)
+    if a == "平空头底仓":
+        # 平掉的是**当时真实开的空头底仓**，不是今天的 base_full 重算（VT scale 会漂）。
+        n = _opened_short_base_amount(o["c"])
+        if n:
+            return round(n)
+        return round(o.get("base_full") or 0)
     if a == "建底仓":
         # 买多少 = 这一单的差额（order_amount，live_signals 用「目标 − 已持有」算好）；
         # 没有 order_amount 时（手上本来是空的）才回落到 target 全额。
@@ -158,7 +192,11 @@ def _notional(o):
             # 多头：峰值 − 底仓 = 加仓层。底仓在现货，另有建底仓单，不能重复买。
             base = float(o.get("base_held") or 0)
             return round(max(0.0, abs(t) - base))
-        return round(abs(t))          # 空头：整个仓就是加仓层，不减
+        # 空头：S15 空头底仓在永续占 1.0×（base_full），突破层只补 0.5×（add）。
+        # 旧写法 `abs(t)` 在「空头底仓 + 突破同时在场」时会把 base 又算一遍 → 1.5× 全当突破层。
+        if o.get("short_base"):
+            return round(max(0.0, abs(t) - float(o.get("base_full") or 0)))
+        return round(abs(t))          # 空头底仓不在场：整个仓就是加仓层，不减
     if a in ("平仓", "止损临近", "即将到期"):
         # 平的是**永续那条腿**，所以口径是加仓层，不是 1.5×。
         # 旧写法对多头用 (BASE+ADD)=1.5× → LINK 算出 120 U，而实际只开了 41 U，
@@ -180,6 +218,10 @@ def _side(o):
         return -1
     if a == "建底仓":
         return 1
+    if a == "开空头底仓":
+        return -1                # 开空 = 卖出（永续做空）
+    if a == "平空头底仓":
+        return 1                 # 平空 = 买回
     if a in ("平仓", "止损临近", "即将到期"):
         return -1 if (o.get("pos") or {}).get("side", 1) > 0 else 1
     return 1 if (o.get("target") or 0) > 0 else -1
@@ -204,6 +246,12 @@ def _stop(o, side):
         if not atr or not px:
             return None
         return round(px - side * ATR_K * atr, 6)
+    if o["action"] == "开空头底仓":
+        # 空头底仓的止损是「入场价 + SHORT_BASE_STOP_ATR×ATR」，段级持久化已算好，
+        # 直接沿用，不在这里重算（重算会与 live_signals 的入场价口径分叉）。
+        return o.get("short_base_stop")
+    if o["action"] == "平空头底仓":
+        return None              # 平仓单，不需要再挂止损
     # 平仓 / 止损临近 / 即将到期 → 沿用在场仓位的止损
     # 建底仓 / 清底仓 / 减底仓 → pos 为 None，自然返回 None（现货无止损）
     p = o.get("pos") or {}
@@ -227,7 +275,9 @@ def new_item(o, bar):
         "state": o.get("state"),
         # 在场仓位的方向（+1 多 / -1 空），只用来判断「平仓类单是不是在平空」。
         # 单看 side 不行：平多也是卖。
-        "pos_side": (o.get("pos") or {}).get("side", 0),
+        # 空头底仓是一笔永续空头，pos_side 恒 -1（它的开/平都不经过 o["pos"]）。
+        "pos_side": (-1 if o["action"] in ("开空头底仓", "平空头底仓")
+                     else (o.get("pos") or {}).get("side", 0)),
         "regime_start": o.get("regime_start"),
         "bar": bar,                      # 建单时的那根 4H（UTC）
         "created": o.get("bar"),
@@ -299,6 +349,9 @@ def sync(sig=None):
     # 状态已经从打折档回到全额档（比如 RANGE→UP），那张减仓单该作废了。
     # 拿 target 自己跟自己比不出来 —— 目标变小和变大拉不开差距。
     baseheld_of = {o["c"]: (o.get("base_held") or 0) for o in sig["coins"]}
+    # 空头底仓是否还该持有（S15）。作废「开空头底仓」单时用：short_base 翻 False
+    # （止损触发 / 日线翻转）就说明这单不用再开了。
+    short_base_of = {o["c"]: bool(o.get("short_base")) for o in sig["coins"]}
     live = {}
     for o in sig["coins"]:
         if o.get("action") not in TTL:
@@ -422,6 +475,19 @@ def sync(sig=None):
                 if bh and t >= bh - 1:
                     note = (f"当前目标 {t:,.0f} U 已回到全额档 {bh:,.0f} U，"
                             f"不必再减底仓")
+        elif i["kind"] == "开空头底仓":
+            # 空头底仓开仓单按**状态**作废，不按 key：它被 _sb_sig 去过重、
+            # 只出现一次，若按「key 不在 live」作废，下一根就会被误清掉。
+            sb = short_base_of.get(i["coin"])
+            if sb is None:
+                continue                  # 这一轮没取到该币，先不动
+            if not sb:
+                note = "空头底仓已离场（止损触发/日线翻转），不必再开"
+        elif i["kind"] == "平空头底仓":
+            # 平仓单不自动作废：离场必须人工结算（done）或明确放弃（drop）。
+            # 理由同开空头底仓 —— 它被 _sb_sig 去过重、不再出现在 live 里，
+            # 按 key 判会在下一根 4H 就被误清掉，等于替用户决定「不用平了」。
+            pass
         else:
             if i["key"] not in live:
                 note = "行情已变化，这条动作不再需要执行"
@@ -621,7 +687,8 @@ def perp_by_coin(items=None):
     for i in items:
         if i.get("status") != "done":
             continue
-        if i.get("kind") not in ("开仓", "平仓", "止损临近", "即将到期"):
+        if i.get("kind") not in ("开仓", "平仓", "止损临近", "即将到期",
+                                 "开空头底仓", "平空头底仓"):
             continue
         amt = i.get("fill_notional")
         amt = abs(float(amt)) if amt is not None else abs(float(i.get("notional") or 0))
@@ -641,10 +708,53 @@ def perp_by_coin(items=None):
             r["bar"] = i.get("bar")
             r["id"] = i.get("id")
             r["side"] = sgn
+        elif i.get("kind") == "开空头底仓":
+            # 空头底仓是一笔独立的永续空头（1.0×），方向恒负。
+            r["net"] -= amt
         else:
             ps = i.get("pos_side") or 0
             r["net"] -= (1 if ps >= 0 else -1) * amt
     return out
+
+
+def acct_perp_held_coins(max_age_min=60):
+    """账户里**实际**有 USDT-M 合约净持仓的币集合（positionAmt≠0）。读不到返回 None。
+
+    为什么需要它：`perp_by_coin()` 只认台账 done，而止损在交易所/手动平掉之后，
+    台账里的「平仓」工单可能还没 done（甚至根本没发）→ 台账说在场、账户已经没了。
+    2026-11-30 用户指出 LINK/XRP 已止损、当前持仓表却还印着这两行，就是这个原因。
+
+    读不到（无 key / 快照过期 / 合约无权限）返回 **None → 降级回纯台账**，
+    绝不在这里联网（同 `_cash_usd`）。**`set()` 和 `None` 语义不同，别混**：
+    `set()` = 账户确实无仓（override 生效）；`None` = 读不到（降级，不动台账）。
+    """
+    try:
+        import binance_account as BA
+        if not BA.enabled():
+            return None
+        s = BA.read_snapshot(max_age_min=max_age_min)
+        if not s or not s.get("perp_ok"):
+            return None
+        return set(s["perp"]["pos"].keys())
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
+def perp_by_coin_real(items=None, max_age_min=60):
+    """`perp_by_coin()` 的账户口径版本：只留账户里**真有净持仓**的币。
+
+    台账口径保留给 `_diag_account_xcheck` 做「台账 vs 账户」对照；这个版本给
+    页面持仓表和邮件主题的持仓计数用 —— 两处必须用同一个口径，否则一封邮件里
+    表说 2 个、主题说 4 个（2026-11-27 已经因为主题/页面各算一遍翻过车）。
+
+    账户快照读不到（None）→ 返回纯台账结果（降级，与历史行为一致）；
+    读到空集 → 返回空字典（账户确实无仓，override 生效）。
+    """
+    m = perp_by_coin(items)
+    acct = acct_perp_held_coins(max_age_min=max_age_min)
+    if acct is None:
+        return m
+    return {c: v for c, v in m.items() if c in acct}
 
 
 def perp_net(items=None):
@@ -863,10 +973,11 @@ def render():
             f'drop &lt;编号&gt;</code><br>'
             f'「参考价」是信号那根 4H 的收盘价，不是限价 —— 隔久了照这个价挂不上。<br>'
             f'<b>「止损」有三种取值，含义不同：</b>'
-            f'<b>数字</b>＝1.5×ATR(14) 硬止损（只有「开仓」新给，平仓类沿用在场那笔）；'
+            f'<b>数字</b>＝1.5×ATR(14) 硬止损（「开仓」与「开空头底仓」新给，'
+            f'平仓类沿用在场那笔）；'
             f'<b>无</b>＝底仓类（建/减/清）都是现货，策略里底仓没有价格止损，'
             f'退出只走「日线状态翻 DOWN → 清底仓」与「系数下调 → 减底仓」两条；'
-            f'<b>—</b>＝卖出单本来就不需要止损，或该单缺 ATR 算不出。</div></div>')
+            f'<b>—</b>＝平仓单/卖出单本来就不需要止损，或该单缺 ATR 算不出。</div></div>')
     return head
 
 
@@ -875,7 +986,8 @@ def render():
 DELAY_CURVE = [(0, 0.0), (1, -7.8), (2, -12.1), (3, -21.7),
                (6, -33.8), (12, -51.3), (18, -59.3), (24, -58.3)]
 KIND_GROUP = {"开仓": "开仓", "平仓": "平仓类", "止损临近": "平仓类", "即将到期": "平仓类",
-              "清底仓": "底仓类", "建底仓": "底仓类", "减底仓": "底仓类"}
+              "清底仓": "底仓类", "建底仓": "底仓类", "减底仓": "底仓类",
+              "开空头底仓": "开仓", "平空头底仓": "平仓类"}
 
 
 def _delay_cost(bars):

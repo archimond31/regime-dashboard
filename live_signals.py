@@ -99,6 +99,13 @@ def _fmt_bj(ms):
     return t.strftime("%m-%d %H:%M")
 
 
+def _fmt_price(v):
+    """价格：大数两位小数、小数四位小数。避免 3.2746581916909743 这种原始浮点。"""
+    if v is None:
+        return "—"
+    return f"{v:,.4f}" if abs(v) < 10 else f"{v:,.2f}"
+
+
 def load_coin(c, now):
     """返回已收盘的 (b4, daily)，且两者都带统一的 ts（收盘毫秒时间戳）。
 
@@ -312,9 +319,44 @@ def analyze(c, now, prev_gate=None):
     o["base_held"] = round(_bw * (gate_val if state != "DOWN"
                                   else (prev_gate if prev_gate is not None else 1.0)))
 
+    # ---- 空头底仓（S15）：cross_fix_down 血统的 DOWN 段持 1.0×，带 1.5ATR 止损 ----
+    # 止损是「有状态」的（段内止损后不重建），需要段级持久化跨 bar 记忆。
+    sb = _load_short_base()
+    sb_stopped = False
+    sb_entry = sb_stop = None
+    if state == "DOWN" and o["blood"] in PC.SHORT_BASE_BLOOD:
+        rs = o.get("regime_start") or ""
+        rec = sb.get(c)
+        # P0-1 兜底：本段「开空头底仓」工单被 drop 且未真开 → 用当前价重新锚定入场/止损。
+        # 否则 main() 重发时工单上的入场价/止损还是「第一次观测段」的旧值，与用户实际
+        # 下单的当前价越差越远（= 追空、止损失真）。
+        if rec and rec.get("start") == rs and _short_base_open_dropped(c):
+            rec = None
+        if not rec or rec.get("start") != rs:
+            # 新段（或 drop 后重新锚定）：入场价 = 当前 4H 收盘，止损 = 入场价 + N×ATR(14)
+            entry = px
+            stop = (entry + PC.SHORT_BASE_STOP_ATR * atr[-1]) if atr[-1] else None
+            rec = dict(start=rs, entry=entry, stop=stop, stopped=False)
+        elif not rec.get("stopped") and rec.get("stop") is not None \
+                and last["high"] >= rec["stop"]:
+            rec["stopped"] = True          # 本根 high 触及止损，段内不再重建
+        sb[c] = rec
+        sb_stopped = rec.get("stopped", False)
+        sb_entry = rec.get("entry")
+        sb_stop = rec.get("stop")
+    else:
+        sb.pop(c, None)                    # 非空头底仓条件 → 清除段状态
+    _save_short_base(sb)
+    o["short_base"] = bool(state == "DOWN" and o["blood"] in PC.SHORT_BASE_BLOOD
+                           and not sb_stopped)
+    o["short_base_stopped"] = sb_stopped
+    o["short_base_entry"] = sb_entry
+    o["short_base_stop"] = sb_stop
+
     tgt, why = PC.target(PC.CAPITAL, c, state, adding=at_peak, closing=closing,
                          scale=scale, base_gate=gate_val,
-                         range_src=o.get("range_src"))
+                         range_src=o.get("range_src"),
+                         blood=o["blood"], short_base_stopped=sb_stopped)
     # 被闸门拦住时 target 恒为 0，但原因不是「没跌破」，得说清楚
     if o.get("gate_blocked") and tgt == 0 and not holding:
         why = f"波动闸门拦截（分位 {pctv * 100:.0f}% > {VOL_Q * 100:.0f}%）→ 不开新仓"
@@ -363,6 +405,32 @@ def _load_bc():
 def _save_bc(d):
     try:
         with open(BASE_CLEAR, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=1, sort_keys=True)
+    except Exception:
+        pass
+
+
+SHORT_BASE_STATE = "_short_base_state.json"
+
+
+def _load_short_base():
+    """空头底仓段状态：{币: {start, entry, stop, stopped}}。
+
+    S15 空头底仓止损是「有状态」的：段内止损后不重建，需要跨 bar 记忆。
+    start = 该 DOWN 段的起始日（regime_start），entry = 入场价（段内第一根满足
+    cross_fix_down 血统那根的 4H 收盘），stop = 入场价 + N×ATR，stopped = 是否已止损。
+    """
+    try:
+        with open(SHORT_BASE_STATE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_short_base(d):
+    try:
+        with open(SHORT_BASE_STATE, "w", encoding="utf-8") as f:
             json.dump(d, f, ensure_ascii=False, indent=1, sort_keys=True)
     except Exception:
         pass
@@ -502,6 +570,29 @@ def _ticket_items():
         return []
 
 
+def _acct_perp_held_coins(max_age_min=60):
+    """账户里**实际**有 USDT-M 合约净持仓的币集合（positionAmt≠0）。读不到返回 None。
+
+    止损触发后，交易所/手动平仓会让该币的 positionAmt 归零、从 positionRisk 里消失；
+    但台账的「平仓 / 平空头底仓」工单可能还没 done，`short_opened` / `short_base_opened`
+    就会误以为还持有。用这个集合去 override：账户里已经没了的仓，别再标「持有」、
+    也别再发平仓单（对着不存在的位置下单）。
+
+    读不到（无 key / 快照过期 / 合约无权限）返回 None → 降级回纯台账（现状），
+    绝不在这里联网 —— 理由同 `_cash_usd`。
+    """
+    try:
+        import binance_account as BA
+        if not BA.enabled():
+            return None
+        s = BA.read_snapshot(max_age_min=max_age_min)
+        if not s or not s.get("perp_ok"):
+            return None
+        return set(s["perp"]["pos"].keys())
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
 def short_opened():
     """哪些币**真的被执行过做空开仓** —— 从工单台账的 done 记录推。
 
@@ -523,7 +614,104 @@ def short_opened():
         if (i.get("status") == "done" and i.get("kind") == "开仓"
                 and i.get("side", 0) < 0):
             out.add(i["coin"])
+    acct = _acct_perp_held_coins()
+    if acct is not None:
+        out &= acct          # 账户里已平（止损/手动）的，别再当在场
     return out
+
+
+def short_base_opened():
+    """哪些币**当前持有**空头底仓（开过、且其后没被平掉）。从工单台账推。
+
+    S15 空头底仓是一笔独立的永续空头，has_pos 基线不能复用突破层（`short_opened`）：
+    空头底仓有自己的一对动作「开空头底仓 / 平空头底仓」。开仓单执行过（done）且
+    其后没有 done 的「平空头底仓」，才算在场。开→平→再开（跨段）按工单号时间序还原。
+    """
+    out = set()
+    try:
+        with open(TICKETS, encoding="utf-8") as f:
+            items = json.load(f).get("items", [])
+    except Exception:
+        return out
+    for i in sorted(items, key=lambda x: x.get("id") or 0):
+        if i.get("status") != "done":
+            continue
+        k = i.get("kind")
+        if k == "开空头底仓":
+            out.add(i["coin"])
+        elif k == "平空头底仓":
+            out.discard(i["coin"])
+    # 止损触发后不再标持有：① 段状态 stopped=True（本地，最可靠，不受账户网络影响）；
+    # ② 账户快照里该币合约净持仓已归零（止损/手动平掉了，但平仓工单没 done）。
+    sb = _load_short_base()
+    for c in list(out):
+        if sb.get(c, {}).get("stopped"):
+            out.discard(c)
+    acct = _acct_perp_held_coins()
+    if acct is not None:
+        out &= acct
+    return out
+
+
+def _short_base_open_dropped(coin):
+    """该币「开空头底仓」最近一次结局是否 drop（放弃），且当前没有 done 的开仓。
+
+    P0-1 兜底：drop = 用户明确放弃这张开仓单（ticket.py drop）。但「该持空头底仓」
+    仍成立时，既没真开（无 done）、去重键 open 又已写死 → 静默断供、不再重发。
+    返回 True = 需要重新锚定入场价（analyze）+ 重新发开仓单（main）。
+    只认「最近一张开空头底仓是 drop 且当前不在场」；真开过（done 且未平）不重发。
+    """
+    try:
+        with open(TICKETS, encoding="utf-8") as f:
+            items = json.load(f).get("items", [])
+    except Exception:
+        return False
+    opened = False
+    last_open = None
+    for i in sorted(items, key=lambda x: x.get("id") or 0):
+        if i.get("coin") != coin:
+            continue
+        k = i.get("kind")
+        if k == "开空头底仓":
+            last_open = i
+            if i.get("status") == "done":
+                opened = True
+        elif k == "平空头底仓" and i.get("status") == "done":
+            opened = False
+    if opened:
+        return False
+    return bool(last_open and last_open.get("status") == "drop")
+
+
+SHORT_BASE_SIG = "_short_base_sig.json"
+
+
+def _load_short_base_sig():
+    """空头底仓「开/平」动作的去重台账：{币: {"seen", "open", "close", "skipped"}}。
+
+    与 `_short_base_state.json` 分开：那个记「入场价/止损/是否止损」的**位置状态**，
+    这个只记「开、平信号这一轮发没发过」。分开的理由和 _base_clear.json 一样——
+    位置状态是逐 bar 演进的（离开 DOWN 就清掉），而信号去重要跨 bar 记住「已发过」。
+    open/close 都以 regime_start 为键：段一变就是新键，自动允许重发。
+    seen 记「上次观测到的段起点」，用于冷启动判定：首次观测（seen 缺失）只记段不追，
+    之后只有 regime_start 变化（段切换）才真正开空头底仓，避免追已走远的旧段。
+    skipped 记「被冷启动跳过的那一段」，页面据此持续标「不追」，与「段切换但上个
+    空头底仓未平、暂不能开」区分开。
+    """
+    try:
+        with open(SHORT_BASE_SIG, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_short_base_sig(d):
+    try:
+        with open(SHORT_BASE_SIG, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=1, sort_keys=True)
+    except Exception:
+        pass
 
 
 def main():
@@ -540,11 +728,81 @@ def main():
     gs.update({o["c"]: o.get("gate_state") for o in rows})
     _save_gate(gs)
 
+    # ---- 空头底仓动作（S15）----
+    # 必须在执行口径之前决定：exec 要看 has_pos，而 has_pos 是台账层面的事。
+    # 空头底仓是独立于突破层的一笔永续空头（自己的开/平动作、自己的 has_pos 基线），
+    # 与现货底仓（建/清底仓）也是两回事 —— 空头没有现货可借，走永续。
+    # 去重两层：`signaled`（这一轮发没发过）+ `short_base_opened`（有没有真的开过）。
+    _sbo = short_base_opened()
+    _sb_sig = _load_short_base_sig()
+    for o in rows:
+        if o["c"] in PC.WATCH_ONLY:
+            continue                 # 观察名单不持仓、不出工单
+        c = o["c"]
+        rs = o.get("regime_start") or ""
+        r = _sb_sig.setdefault(c, {})
+        if o.get("short_base"):
+            # 该持空头底仓。但「该持」≠「现在就该开」：S15 入场价锚定**段起点**
+            # （段内第一根满足 cross_fix_down 那根的 4H 收盘），段起点落在历史里就
+            # 再也回补不了。冷启动用当前价入场等于在 DOWN 段中途追空、止损位也失真。
+            # 所以只在「段切换的当下」开；冷启动首次观测只记段、不追，等下一个新段。
+            prev = r.get("seen")
+            if prev is None:
+                # 冷启动首次观测到该段：起点已过，只记段、不追，并打「跳过」章。
+                r["seen"] = rs
+                r["skipped"] = rs
+                o["short_base_cold"] = True
+            elif prev != rs:
+                # 段切换：进入新 DOWN 段，正常开空头底仓。
+                r["seen"] = rs
+                if c not in _sbo and r.get("open") != rs:
+                    o["action"] = "开空头底仓"
+                    o["note"] = (f"日线 {rs} 起 DOWN（血统 {o.get('blood_label')}），"
+                                 f"开空头底仓 {round(o.get('base_full') or 0)} U"
+                                 f"（永续）；止损 {_fmt_price(o.get('short_base_stop'))}")
+                    r["open"] = rs
+            else:
+                # 同一段：本段被冷启动跳过 → 持续标「不追」（页面持续可见）。
+                if r.get("skipped") == rs:
+                    o["short_base_cold"] = True
+                elif c not in _sbo and r.get("open") == rs and _short_base_open_dropped(c):
+                    # P0-1 兜底：前一张「开空头底仓」被 drop（放弃），重新锚定后重发。
+                    # analyze() 已用当前价重算 entry/stop，这里只需再发一次开仓信号。
+                    o["action"] = "开空头底仓"
+                    o["note"] = (f"前一张开空头底仓被放弃，按当前价重新锚定重发 "
+                                 f"{round(o.get('base_full') or 0)} U（永续）；"
+                                 f"止损 {_fmt_price(o.get('short_base_stop'))}")
+        elif c in _sbo:
+            # 不该持但还开着 → 平空头底仓。离场原因分三种，别混成一团。
+            if r.get("close") != rs:
+                if o.get("short_base_stopped"):
+                    why = f"止损触发（{_fmt_price(o.get('short_base_stop'))}）"
+                elif o["state"] != "DOWN":
+                    why = f"日线翻 {o['state']}"
+                else:
+                    why = "血统改变，不再持空头底仓"
+                o["action"] = "平空头底仓"
+                o["note"] = f"空头底仓离场：{why}"
+                r["close"] = rs
+    _save_short_base_sig(_sb_sig)
+
     # ---- 执行口径：这条动作实盘要不要真下单 ----
     # 必须等所有币都算完再统一判一次：判据里含 has_pos（这笔仓建没建过），
     # 那是台账层面的事，逐币 analyze() 看不到。
     _so = short_opened()
     for o in rows:
+        a = o["action"]
+        if a in ("开空头底仓", "平空头底仓"):
+            # 空头底仓的 has_pos 用自己的基线 _sbo（上面算过），不复用突破层的 _so。
+            _ps = -1                       # 空头底仓是空头
+            _side = -1 if a == "开空头底仓" else 1
+            # 开仓：新开，不存在「这笔没建过」的问题，has_pos 恒 True；
+            # 平仓：必须真的开过（_sbo 里有 done 的开空头底仓），否则平的是不存在的仓。
+            _has = True if a == "开空头底仓" else (o["c"] in _sbo)
+            o["exec"] = PC.executable(a, _side, _ps, _has)
+            o["paper_why"] = (None if o["exec"] else
+                              ("short_off" if not PC.EXECUTE_SHORT else "no_pos"))
+            continue
         _ps = (o.get("pos") or {}).get("side", 0)
         _has = True if _ps >= 0 else (o["c"] in _so)
         o["exec"] = PC.executable(
@@ -607,6 +865,12 @@ def main():
     for o in rows:
         if o.get("watch"):
             continue          # 观察名单不参与底仓：target=0，任何「建/清」都是噪音
+        if o["action"] in ("开空头底仓", "平空头底仓"):
+            # 空头底仓动作这一根已占位（走永续），现货底仓动作（清/建）推迟一根 4H。
+            # 不能在这里覆盖：覆盖会把「开空头底仓」压掉，而它的去重键已记，
+            # 下一轮又不会重发 → 空头底仓静默断供。推迟现货侧、而非抢空头侧，
+            # 因为现货底仓是日线级（TTL 24 根），晚一根无损；空头底仓入场价锚定止损。
+            continue
         if o["pos"] is not None:
             continue                      # 已有 4H 持仓，底仓动作不单独提示
         rs = o.get("regime_start") or ""
@@ -726,7 +990,8 @@ def main():
         astr = f"空 {abs(amt):,.0f}" if amt < 0 else f"{amt:,.0f}"
         print(f"  {r['c']:<5} {r['state']:<6} {r['action']:<8}{astr:>10} U  {r['note']}")
 
-    _ACT = ("开仓", "平仓", "清底仓", "建底仓", "减底仓", "止损临近", "即将到期")
+    _ACT = ("开仓", "平仓", "清底仓", "建底仓", "减底仓", "止损临近", "即将到期",
+            "开空头底仓", "平空头底仓")
     # 分成两组，不能混：urgent 会变成工单，paper 只进策略书。
     # 「需要动作 N 个」如果连纸面空头也数进去，等于每封信都在叫醒你去做不会做的事。
     urgent = [o for o in rows if o["action"] in _ACT and o.get("exec", True)
@@ -734,9 +999,11 @@ def main():
     paper = [o for o in rows if o["action"] in _ACT and not o.get("exec", True)]
     # 策略书记录了空头、但账户从没建过的那几个：它们不是"不做的空头"，
     # 是"错过了入场的空头"。页面上要单列，否则会跟"没这功能"混成一件事。
+    # 判据直接问突破层的 has_pos（_so = short_opened），不借 paper_why ——
+    # paper_why 会被「开空头底仓」等动作覆盖，而突破层的「未建仓」是独立事实。
     unopened = [o["c"] for o in rows
                 if (o.get("pos") or {}).get("side", 0) < 0
-                and o.get("paper_why") == "no_pos"]
+                and o["c"] not in _so]
     # 以「所有品种里最新的那根已收盘 4H」为准，各币数据源不同、可能差一根
     bar = max((o["bar"] for o in rows), default=None)
     if PC.ALLOW_SHORT and PC.EXECUTE_SHORT:
