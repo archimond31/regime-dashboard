@@ -257,6 +257,23 @@ _base_gate.json
 !STRATEGY.md
 !STRATEGY.html
 !_md2html.py
+# S15 复现手册：代码丢失后照此重建（含实际参数、两条回测链、实盘链路）
+!S15_策略复现手册.md
+# S15 从零构建说明书：空目录起步的开发流程 + 代码架构
+!S15_从零构建与落地说明书.md
+# 两条腿分离回归（现货底仓 vs 永续 sleeve 不叠加）
+!_verify_two_legs.py
+# 加密状态趋势追踪策略（CRTF = S15 正式命名）：策略白皮书
+!加密状态趋势追踪策略_开发说明书.md
+# S0/S15 曲线对比脚本与数据（复现验收基准）
+!_exp_s0s15_curve.py
+!_exp_s15_curve_1to5w.py
+!_s0s15_curve.json
+!_s0s15_curve_monthly.json
+!_s0s15_curve_2w.json
+!_s0s15_curve_monthly_2w.json
+!_s15_curve_1to5w.json
+!_s15_curve_monthly.json
 # 杠杆上限研究（三个天花板 + 本金×杠杆矩阵）
 !_exp_leverage.py
 !_exp_capital_lev.py
@@ -344,3 +361,9 @@ holding_*.png
 !_verify_cold_skip.py
 # 已止损幽灵仓过滤（2026-11-30）：台账 done 推的仓 vs 账户实际持仓口径。
 !_verify_perp_real.py
+
+
+# P0 开机自启 + 心跳路径（2026-12-01）：monitor 常驻模式下 cmd 里的心跳块永远不执行，
+# 已挪进 monitor.py；开机入口在 shell:startup，仓库内保存它的委派脚本与回归。
+!deploy/start_monitor.cmd
+!_verify_p0_startup.py

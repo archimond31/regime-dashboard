@@ -2,6 +2,9 @@
 
 > **只是想让它跑起来？不用看这份文档。**
 > 在 PyCharm 里打开 `monitor.py` 按运行，一个窗口一直开着就行，Ctrl+C 停。
+> **开机自启（2026-12-01 加）**：`shell:startup` 里的 `RegimeMonitor.cmd` 会在登录时调用
+> `deploy\start_monitor.cmd`，后者先探测 47653，没人在跑才用 `start /min` 拉起 monitor。
+> 当前 monitor 正在跑时登录不会重复起。验证：`deploy\start_monitor.cmd --dry`。
 > 本文档里的计划任务方案（`install_task.ps1`）已于 2026-11-13 停用 ——
 > 两条路会在同一分钟抢跑，让同一根 4H 发出两封邮件（台账只按 bar 去重，
 > 同一秒双启动两边都还没写台账，挡不住）。要切回计划任务用 `deploy\task_ctl.cmd on`。
@@ -314,24 +317,35 @@ cmd exit = 1          <- 真实退出码被保留，没有被告警逻辑污染
 
 调试时用 `python alert_fail.py 1 --dry`，只打印不真发。
 
-### 6.4 心跳（需要你花 3 分钟配一次）
+### 6.4 心跳（2026-12-01 修好路径；仍需你花 3 分钟配 URL）
 
-这是唯一能发现「机器关了 / 任务被禁 / python 路径失效」的手段 —— 因为那些情况下脚本压根没机会发信。
+这是唯一能发现「机器关了 / 进程死了 / python 路径失效」的手段 —— 那些情况下脚本压根没机会发信。
+
+> **架构修正**：心跳逻辑原先写在 `deploy\run_signal.cmd`，但 11-13 迁到 `monitor.py` 常驻后，
+> monitor 是直接 `subprocess` 调 `run_signal.py` 的，**根本不经过 cmd**，那段心跳一次都不会执行。
+> 现在心跳已挪进 `monitor.py` 的 `run_once()` 成功分支（第 44–58 行的 `heartbeat()`），
+> cmd 里的旧块保留给「切回计划任务」的场景。
 
 1. 打开 https://healthchecks.io，注册（免费版够用）
 2. 新建一个 Check：
    - **Period: 4 hours**
    - **Grace: 1 hour**
 3. 复制它的 ping URL（形如 `https://hc-ping.com/xxxxxxxx-xxxx-...`）
-4. 存成本地文件，**一行，只有 URL 本身**：
+4. 存成本地文件，**一行，只有 URL 本身**（`#` 开头当注释，跳过）：
 
 ```
 deploy\heartbeat.url
 ```
 
-`run_signal.cmd` 每次**成功**跑完会 curl 一下这个地址（失败路径故意不 ping，这样挂掉也会触发超时告警）。文件不存在时行为不变，不影响运行。
+`monitor.py` 每轮**成功**跑完会 curl 一下这个地址（失败轮故意不 ping，这样挂掉会触发超时告警）。文件不存在时行为不变，不影响运行 —— 但现在这样等于**没有外部告警**，机器关了你不会知道。
 
-这个文件已在 `.gitignore` 里 —— UUID 等同口令，泄露了别人就能伪造心跳。
+**验证（不真发 ping、不碰端口锁）**：
+
+```powershell
+python monitor.py --dry-heartbeat
+```
+
+**这个文件已在 `.gitignore` 里** —— UUID 等同口令，泄露了别人就能伪造心跳。
 
 > 不想用第三方服务的话，替代方案是「每天固定时间自查今天有没有发信」，但那依赖同一台机器，
 > 机器关了就一起失效 —— 等于没检。心跳必须是外部的。

@@ -3,8 +3,13 @@
 """常驻监控：跑起来就一直等，每根 4H 收盘后 5 分钟自动算一遍信号。
 
 用法：
-    python monitor.py          # 前台常驻，Ctrl+C 退出
-    python monitor.py --once   # 只跑一次就退出（调试用）
+    python monitor.py              # 前台常驻，Ctrl+C 退出
+    python monitor.py --once       # 只跑一次就退出（调试用）
+    python monitor.py --dry-heartbeat  # 只验证心跳配置，不跑信号、不绑端口
+
+开机自启：由 shell:startup 里的 RegimeMonitor.cmd 调用 deploy/start_monitor.cmd。
+注意 **不能在 WorkBuddy agent 里用 Start-Process 起 monitor.py** —— 4 秒后会被
+job object 清掉；开机自启走的是 Windows 登录脚本，不受该限制。
 
 它做的事：
     1. 启动立刻跑一次（这根本 4H 若已算过，run_signal 内部 0.3 秒就跳过）
@@ -38,6 +43,7 @@ LOGDIR = os.path.join(HERE, "logs")
 LOG = os.path.join(LOGDIR, "monitor.log")
 LOCK_PORT = 47653          # 单实例锁：端口被占 = 已经有一个在跑了
 HOLD_STATE = os.path.join(HERE, ".holdings_state.json")   # 持仓监控「今天跑过没」
+HB_URL = os.path.join(HERE, "deploy", "heartbeat.url")    # 外部心跳 ping URL
 UTC = dt.timezone.utc
 BJ = dt.timezone(dt.timedelta(hours=8))
 DELAY_MIN = 5              # 4H 收盘后再等 5 分钟（等交易所把最后一根 K 线落盘）
@@ -67,6 +73,52 @@ def next_run(t=None):
     return cand
 
 
+def read_heartbeat_url():
+    """读 deploy/heartbeat.url 的第一行有效 URL。没有就是没配，返回 None。
+
+    和 run_signal.cmd 里那段 for /f 等价（一行、只 URL、# 开头当注释）。
+    UUID 等同口令，不写进日志，只在 dry-run 里回显。
+    """
+    try:
+        with open(HB_URL, encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if s and not s.startswith("#"):
+                    return s
+    except Exception:                       # noqa: BLE001 文件不存在=没配，静默降级
+        pass
+    return None
+
+
+def heartbeat(logger, dry=False):
+    """成功跑完一轮后 ping 一次外部心跳。失败绝不-impact 主流程。
+
+    为什么放在 monitor.py 而不是 run_signal.cmd：
+        迁到常驻模式后 monitor 直接 subprocess 调 run_signal.py，根本不经过 cmd，
+        cmd 里的心跳块一次都不会执行。放在这里才真能证明「进程活着」。
+
+    dry=True 时只打印会 ping 什么，不真发（--dry-heartbeat 走这条）。
+    """
+    url = read_heartbeat_url()
+    if not url:
+        logger.info("心跳：未配置 heartbeat.url（no-op）")
+        return
+    if dry:
+        logger.info("[dry] 心跳会 ping：%s", url)
+        return
+    # curl 在本机 cmd 里已验证可用；-f 让 4xx/5xx 也算失败，-m 超时 10s
+    try:
+        devnull = subprocess.DEVNULL
+        r = subprocess.run(["curl", "-fsS", "-m", "10", "-o", str(devnull), url],
+                           cwd=HERE, stdout=devnull, stderr=devnull, timeout=15)
+        if r.returncode == 0:
+            logger.info("心跳：已 ping")
+        else:
+            logger.warning("心跳 ping 失败，退出码 %s（不影响主流程）", r.returncode)
+    except Exception as e:                  # noqa: BLE001 心跳挂了绝不拖垮监控
+        logger.warning("心跳 ping 异常：%s: %s（不影响主流程）", type(e).__name__, e)
+
+
 def run_once(logger):
     """跑一遍 run_signal.py，把它的输出原样收进日志。"""
     t0 = time.time()
@@ -81,6 +133,7 @@ def run_once(logger):
 
     if r.returncode == 0:
         logger.info(f"本轮结束，耗时 {dur:.1f}s")
+        heartbeat(logger)          # 只在成功轮 ping；失败/未跑都算沉默，外部才会告警
         return 0
 
     logger.warning(f"本轮失败，退出码 {r.returncode}，耗时 {dur:.1f}s —— 发故障告警")
@@ -143,6 +196,13 @@ def setup_log(logger):
 def main():
     logger = logging.getLogger("monitor")
     setup_log(logger)
+
+    # dry 验证放在端口锁之前：此时可能已有一个 monitor 在跑，不能去抢 47653。
+    if "--dry-heartbeat" in sys.argv:
+        logger.info("=== 心跳 dry-run（不跑信号、不绑端口、不真发 ping）===")
+        heartbeat(logger, dry=True)
+        logger.info("=== dry-run 结束 ===")
+        return 0
 
     # 单实例：绑一个本地端口当锁。进程退出时 socket 自动释放，不会留下死锁文件。
     guard = socket.socket()
