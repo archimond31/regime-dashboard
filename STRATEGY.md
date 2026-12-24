@@ -95,6 +95,7 @@
 | `use_div` | True | 启用 RSI 背离信号 |
 | `cross_fix` | True | 趋势态可被 MA60 反向穿越纠错 |
 | `range_retrigger` | True | RANGE 态可被 RSI 再触发解除 |
+| `rsi_retrigger_carry` | True | 方案 1A：`rsi_retrigger_down` 进 DOWN 时把 RANGE 累计的 `rng_os`（连续 ≤30 天数）带入 `below` 继续计数，不直接置 `os_confirmed`。只作用于 DOWN 侧；`False` 为旧行为（进 DOWN 清零） |
 | `div_fail` | True | 背离失败自动回 RANGE |
 
 **状态切换规则**（优先级从上到下）：
@@ -105,12 +106,14 @@
 | 任意 | UP | 底背离（价格新低、RSI 未新低） | `divergence_bottom` |
 | UP | RANGE | RSI 连续 2 日 ≥70（确认超买）**之后**又跌破 70 | `rsi_overbought_exit` |
 | UP | DOWN | 收盘连续 2 日跌破 MA60（仅 `range_cross` 血统可触发） | `cross_fix_down` |
-| DOWN | RANGE | RSI 连续 2 日 ≤30（确认超卖）**之后**又升破 30 | `rsi_oversold_exit` |
+| DOWN | RANGE | RSI 连续 2 日 ≤30（确认超卖）**之后**又升破 30 ¹ | `rsi_oversold_exit` |
 | DOWN | UP | 收盘连续 2 日站上 MA60（仅 `range_cross` 血统可触发） | `cross_fix_up` |
 | RANGE | UP | 收盘上穿 MA60（前一根在下方） | `ma60_cross_up` |
 | RANGE | DOWN | 收盘下穿 MA60（前一根在上方） | `ma60_cross_down` |
 | RANGE | UP/DOWN | RSI 连续 2 日 ≥70 / ≤30（价格单侧暴涨暴跌、永不穿 MA60 时的出口） | `rsi_retrigger_*` |
 | 背离态 | RANGE | 价格连续 2 日突破背离摆动极值（背离失败） | `div_fail_top/bottom` |
+
+¹ **超卖确认的计数来源**（方案 1A，2026-12-24 默认启用）：DOWN 内的 ≤30 计数在 `rsi_retrigger_down`（RANGE→DOWN）触发时**不清零**，RANGE 阶段已累计的 `rng_os` 带入 `below` 继续计数（不直接置 `os_confirmed`）。旧行为进 DOWN 即清零，若 RSI 只再 ≤30 一天就回升，`os_confirmed` 永不成立、出口永不武装（BTC 2026-12-15 起 RSI 连续 6 日 >30 仍判 DOWN，直到 12-17 才随此修正转 RANGE）。对称的 UP 侧未改。
 
 **关键设计：状态的"血统"决定它能不能被纠错。**
 

@@ -196,7 +196,7 @@ def daily_states(closes, start_idx, ob=75, os=25, use_div=False, confirm=1, cros
                  div_fail_buf=None, trend_flat=False, trend_flat_ext=0.03, trend_flat_ret=0.03,
                  trend_flat_days=10, ma_slow=120, ma_fast=60,
                  cross_fix_init=False, div_no_same=False, warm_cross=False,
-                 warm_guard_lb=60):
+                 warm_guard_lb=60, rsi_retrigger_carry=True):
     """confirm=1 单日事件触发；confirm>=2 需 RSI 连续 N 日站上 ob（或下 os）才切换。
     趋势→震荡：RSI 连续 confirm 日站上 ob（确认进入超买）后，再跌破 ob（离开超买）才切 RANGE；
       DOWN 对称（确认进入超卖后，再升破 os 才切 RANGE）。强趋势中 RSI 持续超买不离场则不切，
@@ -258,6 +258,19 @@ def daily_states(closes, start_idx, ob=75, os=25, use_div=False, confirm=1, cros
         2 变差，HYPE 2025 从 −0.6R 变 +4.4R、400 天窗口 −27.9% → +22.3%，
         全样本 Calmar 4.94 → 5.28，均优于 WARM。
       结论：**想要的效果有更便宜的实现，这条规则不该默认开**。
+    rsi_retrigger_carry=True（默认，2026-12-24 方案 1A）：`rsi_retrigger_down`
+      从 RANGE 进 DOWN 时，把 RANGE 攒下的 `rng_os`（连续 <=os 的天数）带进 `below`，
+      不置 `os_confirmed`。动机：原实现 reset() 清零后，DOWN 段里若 RSI 只再 <=os
+      一天（below=1<confirm=2）就回升，os_confirmed 永不成立 → `rsi_oversold_exit`
+      出口永不武装（BTC 2026-12-15 起 RSI 连续多日 >30 仍判 DOWN）。
+      沿用计数后，只要次日仍 <=os 一次即确认（os_confirmed=True），之后再 >os 即退出。
+      只在 DOWN 侧（RANGE→DOWN 的 rsi_retrigger_down）；UP 侧不动。
+      **回测（_exp_rsi30_exit.py，11 币 / 50 万 / 2020-09-01~2026-12-23 / S15 空头底仓）**：
+        基线 365.1 万 / 回撤 −59.9% / Calmar 1.36 / 换手 42.6×
+        → 1A 366.3 万 / −57.9% / 1.43 / 42.6×（回撤降 2pp，翻转 1303→1313）
+        对称 1B、方案 2（RSI>30 持续 N 日转 RANGE）均被否决。
+      1A 的定位是修口径不对称（DOWN 的出口该武装），不是收益增强。
+      False = 旧行为（仅用于对照）。
 """
     n = len(closes)
     st = [None] * n
@@ -490,8 +503,11 @@ def daily_states(closes, start_idx, ob=75, os=25, use_div=False, confirm=1, cros
                 if trend_flat:
                     enter_trend(i)
             elif range_retrigger and rng_os >= confirm:
+                k_os = rng_os
                 state = "DOWN"; entry_reason = "range_cross"; reset()
                 triggers[i] = "rsi_retrigger_down"
+                if rsi_retrigger_carry:
+                    below = k_os
                 if trend_flat:
                     enter_trend(i)
         st[i] = state
