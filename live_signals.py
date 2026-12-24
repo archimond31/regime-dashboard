@@ -231,7 +231,11 @@ def analyze(c, now, prev_gate=None):
         elif want == -1:
             trig = px < lo
         o["want"] = want
-        o["triggered"] = bool(trig and not o["gate_blocked"])
+        # 2026-12-10 用户拍板：波动率不满足也照发工单，下不下单人工决定。
+        # gate_blocked 只作为风险提示字段保留（note/面板照显），不再吞掉触发。
+        # 回退开关 PC.TICKET_ON_GATE_BLOCK=False 可恢复旧行为（闸门静默拦截）。
+        _gate_ok = (not o["gate_blocked"]) or PC.TICKET_ON_GATE_BLOCK
+        o["triggered"] = bool(trig and _gate_ok)
         # 距触发还差多少（正数=还要涨/跌多少才触发）
         if want == 1:
             o["need"] = (hi / px - 1) * 100
@@ -263,12 +267,16 @@ def analyze(c, now, prev_gate=None):
             # 不写成「等跌 X% 触发」—— 那是做空语言，账户里没有对应仓位。
             o["action"] = "空仓"
             o["note"] = "日线 DOWN｜现货模式不做空，无 4H 仓位可动"
-        elif o["gate_blocked"]:
-            o["action"] = "闸门拦截"
-            o["note"] = f"波动分位 {pctv*100:.0f}% > {VOL_Q*100:.0f}%，不开新仓"
         elif o["triggered"]:
             o["action"] = "开仓"
             o["note"] = ("4H 收盘突破前 20 根高点" if o["want"] > 0 else "4H 收盘跌破前 20 根低点")
+            # 2026-12-10：波动率不满足也照发工单，但把风险讲清楚，由人工决定下不下单。
+            if o["gate_blocked"]:
+                o["note"] += (f"｜⚠ 波动分位 {pctv*100:.0f}% > {VOL_Q*100:.0f}% "
+                              f"超阈值，照发工单，是否下单人工决定")
+        elif o["gate_blocked"]:
+            o["action"] = "闸门拦截"
+            o["note"] = f"波动分位 {pctv*100:.0f}% > {VOL_Q*100:.0f}%，不开新仓"
         else:
             o["action"] = "空仓"
             o["note"] = (f"需{'涨' if o['want']>0 else '跌'} {o['need']:.2f}% 才触发"
@@ -357,9 +365,11 @@ def analyze(c, now, prev_gate=None):
                          scale=scale, base_gate=gate_val,
                          range_src=o.get("range_src"),
                          blood=o["blood"], short_base_stopped=sb_stopped)
-    # 被闸门拦住时 target 恒为 0，但原因不是「没跌破」，得说清楚
+    # 高波动且未触发、无持仓时 target 为 0，原因不是「没跌破」，得说清楚。
+    # 2026-12-10：已触发的币 at_peak=True → tgt≠0，不会进这里（照发开仓单）。
     if o.get("gate_blocked") and tgt == 0 and not holding:
-        why = f"波动闸门拦截（分位 {pctv * 100:.0f}% > {VOL_Q * 100:.0f}%）→ 不开新仓"
+        why = (f"波动分位 {pctv * 100:.0f}% > {VOL_Q * 100:.0f}% 超阈值｜"
+               f"价格未突破，暂无开仓信号")
     if VT.ENABLED:
         why = f"{why}｜{VT.describe(cf, sg)}"
     if BG.ENABLED and state != "DOWN":
@@ -896,6 +906,12 @@ def main():
                 continue
             act = "清底仓"
             amt = min(amt, round(real))
+            # 必须把截断后的真实持有量写进 order_amount —— 否则 ticket._notional
+            # 的清底仓分支只能读到 base_held（策略当前目标，可能已被 VT 系数抬高到
+            # 远大于实际持仓），照它下单就是超卖。2026-12-05 BNB：note 写「撤 169 U」，
+            # 工单却让卖 338 U（= 目标，账户只有 0.3038 枚 ≈ 131 U），超卖 2.58 倍。
+            # 与建底仓/减底仓同构：截断值走 order_amount，_notional 优先读它。
+            o["order_amount"] = amt
             tail = ("" if PC.EXECUTE_SHORT
                     else "；空头信号只记在策略书里，本账户不下单")
             note = f"日线 {rs} 起转 DOWN，撤掉现货底仓 {amt} U{tail}"
@@ -907,6 +923,9 @@ def main():
                     continue
                 act = "清底仓"
                 amt = min(amt, round(real))
+                # 同 DOWN 分支：截断值必须走 order_amount，防止 ticket 读 base_held
+                # 全额造成超卖（见 897 行 BNB 注释）。
+                o["order_amount"] = amt
                 note = (f"日线 {rs} 起为 RANGE（来路 {o.get('range_src')}），"
                         f"按规则底仓归零，撤掉现货 {amt} U")
             else:

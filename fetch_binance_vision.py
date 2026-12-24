@@ -138,9 +138,18 @@ def _months(start, end):
     return out
 
 
+# 2026-12-01 事故：monitor 常驻进程继承了启动时的 HTTPS_PROXY（后来端口关了），
+# urlopen 默认读环境变量代理 → 所有请求打到死端口 WinError 10061 → _fetch_rest
+# 吞异常退回旧归档 → 邮件价格停在 11-01（一个月前）。
+# data.binance.vision / data-api.binance.vision 国内**可直连**（实测 0.7s），
+# 根本不需要代理；这里显式禁用，避免被环境的代理配置拖死。
+# 注意：binance_account 的账户层仍走自己的代理探测，两者互不影响。
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _get(url, timeout=60):
     req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _NO_PROXY_OPENER.open(req, timeout=timeout) as r:
         return r.read()
 
 
@@ -260,9 +269,14 @@ def load_bars(name, interval="4h", force=False, end=None, tail=True):
         for f in futs:
             rows += f.result()
 
-    # 2) 当月补齐：用按日归档（月归档要等月结才发布）
-    tail_start = datetime(last_full[0], last_full[1], 1, tzinfo=timezone.utc) + timedelta(days=32)
-    tail_start = tail_start.replace(day=1)
+    # 2) 尾部补齐：用按日归档
+    # 2026-12-02 事故：原逻辑是 last_full + 32 天再置 day=1 = 只补「当前月」。
+    # 但 Binance 月归档发布时间滞后——12 月 2 日时 11 月月归档仍 404，
+    # 于是 11 月整月既不在月归档、又不在日归档补数范围，NEAR 等币日线断了整月，
+    # 状态机把 10-31 的 UP 直接延续到 12-01，发出错误的建底仓信号。
+    # 修复：日归档从 last_full 的 1 号开始补（覆盖月归档还没发布的月份），
+    # 与月归档重叠的日子靠后面 ts 去重吞掉，成本只是多下载约 30 个 zip。
+    tail_start = datetime(last_full[0], last_full[1], 1, tzinfo=timezone.utc)
     days = []
     d = tail_start
     while d <= now:

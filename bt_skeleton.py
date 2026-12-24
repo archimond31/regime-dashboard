@@ -166,6 +166,52 @@ def base_series(b4, d1, rg4):
     return [BASE.get(rg4[k], 0.0) * gate[k] * rr[k] for k in range(len(rg4))]
 
 
+def short_base_series(b4, rg4, atr, blood4):
+    """逐 bar 的空头底仓倍数（0 或 -1.0）。S15：血统 ∈ SHORT_BASE_BLOOD 的 DOWN 段持有
+    1.0×，入场价 + SHORT_BASE_STOP_ATR×ATR 固定止损，触发后本段内不重建。
+
+    与实验 _exp_short_mirror.py 的 _base_hold 逐 bar 等价（bs=1.0、bs_guard=False、
+    bs_stop=SHORT_BASE_STOP_ATR）。空头底仓走**永续**（吃资金费），所以只并入 pos
+    的永续层（sleeve = pos - base），**不放**现货 base —— 空头没有现货可借。
+    SHORT_BASE_BLOOD 为空集合 = 关闭空头底仓（退化为 S0，out 全 0）。
+    blood4 为 None（如 BLOCK_INIT=False）同样关闭空头底仓 —— 与「血统逻辑整体关闭」
+    的对照语义一致。
+    """
+    import portfolio_config as PC
+    bs_blood = PC.SHORT_BASE_BLOOD
+    bs_stop = PC.SHORT_BASE_STOP_ATR if bs_blood else None
+    out = [0.0] * len(b4)
+    holding = False
+    stop = None
+    stopped = False
+    for k in range(len(b4)):
+        if rg4[k] != "DOWN":
+            holding = False
+            stop = None
+            stopped = False
+            continue
+        ok_b = blood4 is not None and blood4[k] in bs_blood
+        if holding:
+            if stop is not None and b4[k]["high"] >= stop:
+                holding = False
+                stop = None
+                stopped = True
+                continue
+            if not ok_b:
+                holding = False
+                stop = None
+                continue
+            out[k] = -1.0
+        else:
+            if stopped:
+                continue               # 本段已止损，不再重建
+            if ok_b:
+                holding = True
+                stop = (b4[k]["close"] + bs_stop * atr[k]) if (bs_stop and atr[k]) else None
+                out[k] = -1.0
+    return out
+
+
 def _daily_closes(b4):
     """4H → 日线收盘序列（只保留状态机需要的最小字段）。
 
@@ -349,7 +395,11 @@ def build(coin):
     b4 = agg4h(b)
     rg4 = [rg[x["src"]] for x in b4]
     atr = atr_wilder(b4, 14)
-    sig, trades = signals(b4, rg4, atr, vol_q=VOL_Q, coin=coin)
+    # 显式算血统：突破层的 init 屏蔽（signals 内部）与空头底仓（short_base_series）
+    # 共用同一份 blood4，避免两处各自推一遍分叉。BLOCK_INIT=False 时 blood4=None，
+    # 空头底仓随之关闭（与「血统逻辑整体关闭」的对照语义一致）。
+    blood4 = blood_of(b4, coin) if BLOCK_INIT else None
+    sig, trades = signals(b4, rg4, atr, vol_q=VOL_Q, coin=coin, blood4=blood4)
 
     n = len(b4)
     # 底仓 = 状态基础值 × RANGE 系数（按来路查配置，见 range_ratio_series）。
@@ -357,7 +407,9 @@ def build(coin):
     # 以免两处口径分叉（2026-11-19 踩过这个坑）。
     rr = range_ratio_series(rg4)
     base = [BASE.get(rg4[k], 0.0) * rr[k] for k in range(n)]
-    pos = [base[k] + ADD * sig[k] for k in range(n)]
+    # 空头底仓（S15）走永续层，单独记、不并进现货 base（空头无现货，必须吃资金费）。
+    sbase = short_base_series(b4, rg4, atr, blood4)
+    pos = [base[k] + ADD * sig[k] + sbase[k] for k in range(n)]
 
     nav = nav_base = nav_bh = 1.0
     curve = []

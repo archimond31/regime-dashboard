@@ -18,14 +18,17 @@
 
 **仓库是 public。密钥绝不能进仓库，一行都不行。**
 
-- 存储位置：`%LOCALAPPDATA%\\regime_dashboard\\cex.enc`，**在仓库之外**，
+- 存储位置：Windows `%LOCALAPPDATA%\\regime_dashboard\\cex.enc`；Linux
+  `$XDG_CONFIG_HOME/regime_dashboard/cex.enc`（默认 `~/.config/...`）。**都在仓库之外**，
   就算哪天 `git add -A` 也不可能带进去。
-- 加密方式：Windows DPAPI（`CryptProtectData`），密钥材料由 Windows 用**当前用户**的
-  登录凭据派生。含义是：
-    · 换一台机器拷过去 → 解不开；
-    · 同一个机器换一个 Windows 用户 → 解不开；
-    · 不需要记密码，也就没有「密码写在代码里」这个次生灾难。
-  代价也在这里：**重装系统或换用户会丢**，那就重新 `set` 一次（重跑不花钱）。
+- 加密方式（2026-12-01 起双平台，密文靠 MAGIC 头自动识别）：
+    · **Windows**：DPAPI（`CryptProtectData`），密钥由 Windows 用当前用户登录凭据派生。
+      换机器/换用户解不开；不需要记密码。**原有 cex.enc 字节级不变，仍能读。**
+    · **Linux**（云服务器没有 DPAPI）：口令 `REGIME_CEX_PASS` → `scrypt` 派生密钥 →
+      HMAC-SHA256 CTR 流加密 + HMAC 认证标签。口令由 systemd `EnvironmentFile` 注入
+      （仓库外、chmod 600）。口令错了会认证失败，**不会静默解出乱码**。
+  代价：重装/换机器口令丢了就重新 `set` 一次（重跑不花钱）。
+  缺口令时 `enabled()` 返回 False → 退回纯台账模式，**不崩溃、不假装能用**。
 - 明文只在内存里存在一次请求的时间，不落盘、不进日志、不进 json。
 - 打印一律走 `mask()`（`AbCdEf…wXyZ`），任何地方都不出现完整 secret。
 
@@ -103,7 +106,6 @@
 顺序做 TCP 探测取第一个通的。都探不到才直连（然后大概率 502，会给你明确提示）。
 """
 import ctypes
-import ctypes.wintypes as wt
 import datetime as dt
 import getpass
 import hashlib
@@ -122,6 +124,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SNAP = os.path.join(HERE, ".cex_snapshot.json")
 APP = "regime_dashboard"
 ENTROPY = b"regime_dashboard/cex/v1"
+
+# 跨平台（2026-12-01）：Windows 继续用 DPAPI（现有 cex.enc 必须能继续读）；
+# Linux 云服务器没有 DPAPI，改用「口令 + scrypt + HMAC-SHA256 CTR + 认证标签」。
+# 两套格式靠 MAGIC 头自动识别，**不是靠猜**：读的时候看头，写的时候看平台/口令。
+IS_WIN = os.name == "nt"
+PASS_ENV = "REGIME_CEX_PASS"
+PASS_MIN = 12
+MAGIC = b"RDCEX1\x00"
+KDF_N, KDF_R, KDF_P, KDF_LEN = 1 << 14, 8, 1, 64
 
 SPOT_HOSTS = ["https://api.binance.com", "https://api1.binance.com",
               "https://api-gcp.binance.com", "https://api4.binance.com"]
@@ -151,46 +162,129 @@ SKIP_ASSET = set()
 
 
 # ============================================================
-# 一、DPAPI 加解密
+# 一、加解密：Windows DPAPI / Linux scrypt+HMAC（两套并存）
 # ============================================================
-class _BLOB(ctypes.Structure):
-    _fields_ = [("cbData", wt.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+if IS_WIN:
+    import ctypes.wintypes as wt
+
+    class _BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wt.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
 
 
-def _mkblob(data):
-    """返回 (BLOB, 持有内存的 buffer)。buffer 必须一直被引用，否则 GC 走后指针就悬了 ——
-    这是 ctypes 里最经典的 use-after-free，报错形式是「解密出来是乱码」而不是崩溃。"""
-    if not data:
-        data = b"\0"
-    buf = ctypes.create_string_buffer(data, len(data))
-    return _BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))), buf
+if IS_WIN:
+    def _mkblob(data):
+        """返回 (BLOB, 持有内存的 buffer)。buffer 必须一直被引用，否则 GC 走后指针就悬了 ——
+        这是 ctypes 里最经典的 use-after-free，报错形式是「解密出来是乱码」而不是崩溃。"""
+        if not data:
+            data = b"\0"
+        buf = ctypes.create_string_buffer(data, len(data))
+        return _BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))), buf
+
+    def _dpapi(data, protect):
+        din, _keep_in = _mkblob(data)
+        ent, _keep_ent = _mkblob(ENTROPY)
+        dout = _BLOB()
+        if protect:
+            ok = ctypes.windll.crypt32.CryptProtectData(
+                ctypes.byref(din), "regime_dashboard", ctypes.byref(ent),
+                None, None, 0, ctypes.byref(dout))
+        else:
+            ok = ctypes.windll.crypt32.CryptUnprotectData(
+                ctypes.byref(din), None, ctypes.byref(ent),
+                None, None, 0, ctypes.byref(dout))
+        if not ok:
+            raise OSError("DPAPI 失败（错误码 %d）" % ctypes.GetLastError())
+        try:
+            return ctypes.string_at(dout.pbData, dout.cbData)
+        finally:
+            ctypes.windll.kernel32.LocalFree(dout.pbData)
 
 
-def _dpapi(data, protect):
-    din, _keep_in = _mkblob(data)
-    ent, _keep_ent = _mkblob(ENTROPY)
-    dout = _BLOB()
-    if protect:
-        ok = ctypes.windll.crypt32.CryptProtectData(
-            ctypes.byref(din), "regime_dashboard", ctypes.byref(ent),
-            None, None, 0, ctypes.byref(dout))
-    else:
-        ok = ctypes.windll.crypt32.CryptUnprotectData(
-            ctypes.byref(din), None, ctypes.byref(ent),
-            None, None, 0, ctypes.byref(dout))
-    if not ok:
-        raise OSError("DPAPI 失败（错误码 %d）" % ctypes.GetLastError())
-    try:
-        return ctypes.string_at(dout.pbData, dout.cbData)
-    finally:
-        ctypes.windll.kernel32.LocalFree(dout.pbData)
+# ---- Linux：口令派生（scrypt）+ HMAC-SHA256 CTR 流 + 认证标签 ------------
+def passphrase():
+    """Linux 的「密钥」= 环境变量里的口令串。没配/太短 → None（= 未启用凭据）。
+
+    为什么用环境变量而不是文件：仓库是 public，任何落在本机项目目录的文件都可能被
+    git add 带走。环境变量由 systemd EnvironmentFile 注入，文件在仓库外、chmod 600。
+    """
+    v = (os.environ.get(PASS_ENV) or "").strip()
+    return v.encode("utf-8") if len(v) >= PASS_MIN else None
+
+
+def _derive(pw, salt):
+    return hashlib.scrypt(pw, salt=salt, n=KDF_N, r=KDF_R, p=KDF_P, dklen=KDF_LEN)
+
+
+def _crypt_stream(key, nonce, n):
+    """HMAC-SHA256(nonce||counter) 拼出 n 字节密钥流（CTR 模式）。标准库可实现的 PRG。"""
+    out = bytearray()
+    ctr = 0
+    while len(out) < n:
+        out.extend(hmac.new(key, nonce + ctr.to_bytes(4, "big"), hashlib.sha256).digest())
+        ctr += 1
+    return bytes(out[:n])
+
+
+def _seal_pass(data, pw):
+    salt = os.urandom(16)
+    nonce = os.urandom(16)
+    enc_k, mac_k = _derive(pw, salt)[:32], _derive(pw, salt)[32:]
+    ct = bytes(a ^ b for a, b in zip(data, _crypt_stream(enc_k, nonce, len(data))))
+    tag = hmac.new(mac_k, MAGIC + salt + nonce + ct, hashlib.sha256).digest()
+    return MAGIC + salt + nonce + ct + tag
+
+
+def _unseal_pass(blob, pw):
+    if not blob.startswith(MAGIC):
+        raise OSError("不是本格式的密文（缺少 %s 头）" % MAGIC[:5].decode("ascii", "replace"))
+    body = blob[len(MAGIC):]
+    if len(body) < 16 + 16 + 32:
+        raise OSError("密文长度不足（可能被截断）")
+    salt, nonce, ct, tag = body[:16], body[16:32], body[32:-32], body[-32:]
+    dk = _derive(pw, salt)
+    enc_k, mac_k = dk[:32], dk[32:]
+    want = hmac.new(mac_k, MAGIC + salt + nonce + ct, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, want):
+        raise OSError("认证失败：口令错误或密文被篡改")
+    return bytes(a ^ b for a, b in zip(ct, _crypt_stream(enc_k, nonce, len(ct))))
+
+
+def seal(data):
+    """统一加密入口：Windows 无口令走 DPAPI；其余走口令格式。"""
+    if IS_WIN and passphrase() is None:
+        return _dpapi(data, True)
+    pw = passphrase()
+    if not pw:
+        raise OSError("未配置口令环境变量 %s（长度 >= %d）" % (PASS_ENV, PASS_MIN))
+    return _seal_pass(data, pw)
+
+
+def unseal(blob):
+    """统一解密入口：按 MAGIC 头判别格式，兼容历史 DPAPI 密文。"""
+    if IS_WIN and not blob.startswith(MAGIC):
+        return _dpapi(blob, False)
+    pw = passphrase()
+    if not pw:
+        raise OSError("这封密文需要口令 %s，但没配" % PASS_ENV)
+    return _unseal_pass(blob, pw)
+
+
+def crypt_backend():
+    """当前走哪套加密（给 show / 自检显示，不泄密）。"""
+    if IS_WIN and passphrase() is None:
+        return "DPAPI（绑定当前 Windows 用户）"
+    return "scrypt+HMAC（口令环境变量 %s）" % PASS_ENV
 
 
 # ============================================================
 # 二、凭据存储
 # ============================================================
 def store_path():
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    # Linux 用 XDG 约定；Windows 保持原路径一字不改（现有 cex.enc 必须继续可读）
+    if IS_WIN:
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
     return os.path.join(base, APP, "cex.enc")
 
 
@@ -210,14 +304,17 @@ def save_creds(key, secret, extra=None):
     rec = dict(key=key, secret=secret, saved_bj=now_bj().strftime("%Y-%m-%d %H:%M:%S"))
     if extra:
         rec.update(extra)
-    blob = _dpapi(json.dumps(rec, ensure_ascii=False).encode("utf-8"), True)
+    blob = seal(json.dumps(rec, ensure_ascii=False).encode("utf-8"))
     tmp = p + ".tmp"
     with open(tmp, "wb") as f:
         f.write(blob)
     os.replace(tmp, p)
-    # 尽力收紧 ACL（失败不致命：文件已在用户目录且是密文）
+    # 收紧文件权限（失败不致命：文件已在用户目录且是密文）
     try:
-        os.system(f'icacls "{p}" /inheritance:r /grant:r "%USERNAME%":F >nul 2>&1')
+        if IS_WIN:
+            os.system(f'icacls "{p}" /inheritance:r /grant:r "%USERNAME%":F >nul 2>&1')
+        else:
+            os.chmod(p, 0o600)
     except Exception:                                        # noqa: BLE001
         pass
     return p
@@ -228,11 +325,14 @@ def load_creds():
     if not os.path.exists(p):
         return None
     try:
-        raw = _dpapi(open(p, "rb").read(), False)
+        raw = unseal(open(p, "rb").read())
         c = json.loads(raw.decode("utf-8"))
     except Exception as e:                                   # noqa: BLE001
         print(f"[凭据] 解不开 {p}：{type(e).__name__}: {e}")
-        print("       换了机器/Windows 用户，或者重装过系统 → 重新 `set` 一次即可")
+        if IS_WIN:
+            print("       换了机器/Windows 用户，或者重装过系统 → 重新 `set` 一次即可")
+        else:
+            print(f"       确认 %s 已设且没错；密文跨机器搬过来也解不开" % PASS_ENV)
         return None
     if not c.get("key") or not c.get("secret"):
         print("[凭据] 密文里缺少 key/secret，重新 `set`")
@@ -261,11 +361,39 @@ def _probe(port, timeout=0.5):
 
 _PROXY = "?"
 
+# 2026-12-02 事故：WorkBuddy 会话注入 HTTPS_PROXY=127.0.0.1:55983（它自己的 MCP
+# 端口），TCP 探得通但转发币安一律 502。旧逻辑只看「端口通不通」就采信 →
+# 账户层连续几轮读不到快照、页面退回纯台账。现在改成**探通后再实测币安公开端点**：
+# /api/v3/time 不需要签名，200 才算这个代理真能用。显式 BINANCE_PROXY 仍最高优先，
+# 不做实测（用户指定的就是权威，实测失败让他自己看到报错）。
+PROXY_TEST_URL = "https://api.binance.com/api/v3/time"
+
+
+def _proxy_works(px, timeout=6):
+    """代理能否真的访问币安：打一次免签名的 /api/v3/time，200 且能解析才算通。
+
+    不用 _open()：那会递归调用 proxy_url()。这里直接用候选代理建 opener。
+    """
+    if not px:
+        return False
+    if "://" not in px:
+        px = "http://" + px
+    try:
+        op = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"https": px, "http": px}))
+        with op.open(urllib.request.Request(PROXY_TEST_URL,
+                                            headers={"User-Agent": "Mozilla/5.0"}),
+                     timeout=timeout) as r:
+            d = json.loads(r.read().decode("utf-8", "replace"))
+            return isinstance(d, dict) and "serverTime" in d
+    except Exception:                                        # noqa: BLE001
+        return False
+
 
 def proxy_url():
-    """`BINANCE_PROXY` > 环境变量（探通才采信）> 按 PROXY_PORTS 探测。结果缓存。
+    """`BINANCE_PROXY` > 环境变量（探通**且实测币安可用**才采信）> 端口列表探测。
 
-    两个坑，都是实测踩出来的：
+    三个坑，都是实测踩出来的：
 
     1. **本会话的 `HTTPS_PROXY=http://127.0.0.1:59826` 是 WorkBuddy 沙箱注入的**，
        在你自己的终端里不存在。无条件采信它 → 脚本在我这儿"能跑"、在你那儿超时。
@@ -275,6 +403,10 @@ def proxy_url():
        `https_proxy` 合并成同一个键，后写的那个赢。代理工具写大写、shell profile 写小写
        是常见组合，合并结果就不可预测 —— 实测拿到的就是小写那个（59826）。
        想指定就用 `BINANCE_PROXY`，显式覆盖一切猜测。
+
+    3. **端口通 ≠ 代理能用**（2026-12-02）。WorkBuddy 注入的 55983 TCP 通，但转发
+       币安一律 502；真正能用的 7890 排在它后面。所以环境变量候选也要实测币安端点，
+       失败就继续往下试，不能一个伪代理把整条链堵死。
     """
     global _PROXY
     if _PROXY != "?":
@@ -295,12 +427,18 @@ def proxy_url():
         host = m.hostname or "127.0.0.1"
         if host in ("127.0.0.1", "localhost") and not _probe(port):
             continue                       # 幽灵代理：变量在、进程不在
+        if not _proxy_works(v):
+            continue                       # 端口通但转发 502（WorkBuddy 伪代理）
         _PROXY = v
         return v
     for port in PROXY_PORTS:
-        if _probe(port):
-            _PROXY = f"http://127.0.0.1:{port}"
-            return _PROXY
+        if not _probe(port):
+            continue
+        px = f"http://127.0.0.1:{port}"
+        if not _proxy_works(px):
+            continue                       # 同理：探通不等于能用
+        _PROXY = px
+        return px
     _PROXY = ""
     return ""
 
@@ -616,8 +754,16 @@ def read_snapshot(max_age_min=60):
 
 
 def enabled():
-    """有没有凭据。**所有集成点的总开关** —— 没配就是纯台账模式，行为与今天完全一致。"""
-    return os.path.exists(store_path())
+    """有没有凭据。**所有集成点的总开关** —— 没配就是纯台账模式，行为与今天完全一致。
+
+    Linux 上必须同时有密文文件和口令；缺口令时密文解不开，等于没凭据，
+    绝不能让下游拿到一个「假 enabled=True」然后在 refresh 里抛异常。
+    """
+    if not os.path.exists(store_path()):
+        return False
+    if not IS_WIN and passphrase() is None:
+        return False
+    return True
 
 
 def refresh(max_age_min=10, quiet=True):
@@ -744,7 +890,7 @@ def _cmd_set(argv):
                          if pr["rows"] else None),
     })
     print(f"\n已加密写入 {p}")
-    print(f"  加密方式 DPAPI（绑定当前 Windows 用户 {os.environ.get('USERNAME')}）")
+    print(f"  加密方式 {crypt_backend()}")
     print(f"  能力 现货={'✓' if caps['spot'] else '✗'}　"
           f"合约={'✓' if caps['futures'] else '✗'}")
     print("  下一步：python binance_account.py snap")

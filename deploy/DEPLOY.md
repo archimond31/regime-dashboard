@@ -3,6 +3,12 @@
 > 状态：方案稿，待确认后落地。
 > 目标：解决 GitHub Actions 的两件事 —— ① cron 不准时/漏跑；② 拿不到实时 K 线。
 
+> **2026-12-01 修订（读之前先看）**：本地已迁到 `monitor.py` 常驻（计划任务停用）。
+> 下面 §4 的 systemd **timer**（一天 7 次调 `run_signal.py`）是旧架构，云端应改用
+> **service 常驻 `monitor.py`**（`Restart=always`），两者二选一不能同开。
+> §3.5 的凭据步骤也已变：Linux 没有 DPAPI，`binance_account.py` 现在支持口令派生格式，
+> 见下面新增的 §3.5b。**本文件其余网络/选型/成本部分仍有效。**
+
 ---
 
 ## 0. 边界：搬什么，不搬什么
@@ -32,15 +38,44 @@
 
 结论：**最低配都嫌浪费**，不要为性能多花钱。钱应该花在「网络位置」上。
 
-### 1.2 位置是唯一重要的参数
+### 1.2 位置是唯一重要的参数（2026-12-01 实测更正）
 
-| 位置 | `api.binance.com` | `data.binance.vision` | 结论 |
+**要分两层看，别笼统说「国内不能跑」**：
+
+| 位置 | 信号层<br>`data.binance.vision` / `data-api...` | 账户层<br>`api.binance.com` / `fapi...` | 结论 |
 |---|---|---|---|
-| 香港 / 新加坡 / 东京 | 直连，50–100ms | 直连 | ✅ 首选 |
-| 国内（阿里云/腾讯云内地节点） | **大概率不通** | 可直连（纯 CDN） | ❌ 白搬 |
-| 美国 | 可通但受监管限制，不推荐 | 可通 | ⚠️ 不必要 |
+| 香港 / 新加坡 / 东京 | 直连 | 直连，50–100ms | ✅ **首选**，两层都齐 |
+| 国内（阿里云/腾讯云内地节点） | **直连通**（实测 200 / 404=端点活） | **不通**（实测连接失败 000） | ⚠️ **能跑信号，但账户层退回纯台账**（幽灵仓/止损 override 失效）。要么接受降级，要么自己配跨境代理 |
+| 美国 | 可通 | 受监管限制，不推荐 | ⚠️ 不必要 |
+
+本机实测命令（**必须绕开本地代理**，否则测的是代理不是服务器）：
+
+```bash
+for h in data.binance.vision data-api.binance.vision api.binance.com fapi.binance.com; do
+  echo "$h -> $(curl --noproxy '*' -s -m 8 -o /dev/null -w '%{http_code}' https://$h/)"
+done
+```
+
+`data-api.binance.vision` 根路径返回 404 是**正常的**（没有根资源），说明 HTTPS 通；
+真实 klines 端点带参数会返回 200。`api/fapi` 返回 `000` 才是连接失败。
 
 买之前务必先测连通性。测不通就退（轻量服务器一般支持 7 天无理由）。
+
+### 1.2b 「中国站 + 自装代理」为什么是个伪方案
+
+装代理**客户端**（Clash/v2ray）只是本地转发器，**它自己不产生境外出口** —— 必须另有一个
+境外上游节点可连。于是出现悖论：**你既然已经有境外节点，直接把整套系统放那台机器上即可**，
+中国站那台只为了跑信号层，省不下什么，反而多一跳。
+
+若仍要走这条路（例如中国站机器已买/信号层必须留境内）：
+
+1. 代理客户端监听本地端口，在 `regime.env` 里显式写
+   `BINANCE_PROXY=http://127.0.0.1:<端口>` —— 别依赖自动探测（端口会漂移）。
+2. **静默降级是最危险的坑**：代理进程在、但上游节点挂了 → 本地端口还通 → 代码采信它 →
+   账户请求超时 → `enabled()` 仍 True、`refresh()` 返回 None → 页面悄悄退回纯台账。
+   你以为在看账户事实，其实看的是台账推定。必须靠外部心跳 + 定期 `show` 核对。
+3. 若给币安 key 开了 IP 白名单，代理出口 IP 一换 key 就失效（当前 key `ipRestrict=关`，暂不受影响）。
+4. 境内机器经代理访问境外交易所，合规风险自行评估。
 
 ### 1.3 候选清单
 
@@ -157,7 +192,34 @@ sudo -u signal python3 notify_mail.py --dry
 
 ---
 
-## 4. systemd timer
+## 3.5b 凭据（2026-12-01 新增，Linux 专用）
+
+DPAPI 是 Windows 独占，云服务器上解不开。现在 `binance_account.py` 用 MAGIC 头自动
+识别两套格式：Windows 继续读 DPAPI 密文（本地那份不用动），Linux 走口令派生。
+
+1. 把 `set` 录入的 key/secret 安全传到服务器（临时文件 + 用完 `shred`，不要贴聊天窗口）
+2. 生成一个**至少 12 字符**的口令（比如 openssl rand -base64 24），写进仓库外的
+   `/opt/regime-signal/regime.env`：
+
+```bash
+sudo -u signal tee /opt/regime-signal/regime.env > /dev/null <<'EOF'
+REGIME_CEX_PASS=<你的口令>
+EOF
+sudo chmod 600 /opt/regime-signal/regime.env
+```
+
+3. 在服务器上重新录入一次凭据（让它按 Linux 格式加密存到 `~/.config/regime_dashboard/cex.enc`）：
+
+```bash
+sudo -u signal bash -c 'set -a; . /opt/regime-signal/regime.env; set +a; \
+  cd /opt/regime-signal/repo && python3 binance_account.py set --from <临时凭据文件>'
+```
+
+4. 验证：`sudo -u signal bash -c 'set -a; . /opt/regime-signal/regime.env; set +a; \
+   python3 binance_account.py show'` —— 能看到掩码 key 和快照就算通。
+   **缺口令时 `enabled()` 返回 False，系统退回纯台账模式，不会崩。**
+
+## 4. systemd timer（旧架构；常驻模式请看 §4b）
 
 系统时区已是 UTC，所以 `OnCalendar` 直接写 UTC 时刻，不用换算。
 
@@ -211,6 +273,48 @@ sudo systemctl start regime-signal.service   # 立刻手动跑一次验证
 sudo journalctl -u regime-signal.service -n 40 --no-pager
 tail -40 /opt/regime-signal/logs/signal.log
 ```
+
+### 4b. 常驻模式（与本地 monitor.py 一致，推荐）
+
+如果云端要成为唯一入口、且想和本机行为一致，用 service 常驻而不是 timer：
+
+**`/etc/systemd/system/regime-monitor.service`**
+
+```ini
+[Unit]
+Description=Crypto 4H signal monitor (resident)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=signal
+Group=signal
+WorkingDirectory=/opt/regime-signal/repo
+EnvironmentFile=/opt/regime-signal/regime.env
+ExecStart=/usr/bin/python3 -u monitor.py
+Restart=always
+RestartSec=30
+StandardOutput=append:/opt/regime-signal/logs/monitor.log
+StandardError=append:/opt/regime-signal/logs/monitor.log
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now regime-monitor
+systemctl status regime-monitor
+tail -30 /opt/regime-signal/logs/monitor.log
+```
+
+`Restart=always` 已经覆盖了 §6 心跳想解决的「进程死了」——但**机器关机/网络断**仍要靠
+外部心跳（healthchecks.io），因为那时 whole machine 都没了， systemd 也救不了。
+心跳逻辑已在 `monitor.py` 里，配 `deploy/heartbeat.url` 即可（§6.4）。
+
+> **切流铁律**：云端起来之前先把本机 monitor 停掉。两边各有独立台账
+> `.notify_state.json` / `_tickets.json`，同时跑 = 同一根 4H 发两封邮件。
 
 ### 4.1 ExecStartPre 里的两个细节
 

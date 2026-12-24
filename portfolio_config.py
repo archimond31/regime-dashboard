@@ -104,6 +104,15 @@ import math
 #   若哪天权益真的偏离 10% 以上，`_recon.py` 的 cap_drift 会说话，届时先空仓再改。
 CAPITAL = 2000.0          # 起始本金（USDT）；实盘请传入当前实际权益
 
+# ---------- 波动闸门：拦「下单」还是只拦「提示」 ----------
+# 2026-12-10 用户拍板：波动分位不满足（pct > VOL_Q）时也照发工单，
+# 「下不下单由人工自己决定」。闸门从「静默吞掉信号」降级为「note 里的风险提示」。
+# 注意与底仓无关：建/清/减底仓从来不看波动闸门，一直在发。
+# 这里只影响 4H 突破开仓层（开仓/开空头底仓）——原来 gate_blocked 会把
+# triggered 压成 False、action 写成「闸门拦截」（不在 TTL 表 → 不开单）。
+# True（默认）= 照发工单，风险写进 note；False = 旧行为，闸门静默拦截。
+TICKET_ON_GATE_BLOCK = True
+
 # ---------- 模式：策略能力 vs 账户执行，两个开关不能合并 ----------
 ALLOW_SHORT = True        # 策略层：算不算空头。False = 连信号都不产生（峰值降到 1.0×）
 #
@@ -211,6 +220,32 @@ SINGLE_CAP = 0.25         # 单币权重上限：防止容量填充把仓位全�
 # ---------- 敞口结构（相对单币权重）----------
 BASE_RATIO = 1.0          # 底仓：UP/RANGE 时持有
 ADD_RATIO = 0.5           # 加仓层：突破后追加（多头叠加 / 空头唯一来源）
+
+# ---------- 空头底仓（S15，2026-11-27 用户拍板切实盘）----------
+# 空头底仓：只在「血统 ∈ SHORT_BASE_BLOOD」的 DOWN 段持有 1.0×，带固定 ATR 止损，
+#   触发后本段内不重建。这是 _exp_short_mirror.py 里 S15 的结论。
+# 【状态更正 2026-11-30】原注释写「实盘未启用、待样本外检验通过后切 target」，
+#   但 11-27 用户基于「市场成熟」主观拍板已切实盘（回测先行 + live_signals 工单），
+#   并明确记录「不是数据支持的决策」。样本外检验始终未通过，这个事实不因实盘而改变。
+# 【未上生产的理由（与 DN=0.0、cross_fix_init 同构，别只看全期汇总）】
+#   全期 +60 万 / Calmar 0.71→0.86，但改善 84% 来自 2026 单年；2024 是明确反例
+#   （+116%→+101%，仍跑输 S0 的 −15pp）。止损只是把「假 DOWN 段的无限扛」换成
+#   「有限亏」，代价是放弃一部分崩盘年赔付 —— 危机保险结构，不是 alpha。
+# 【2026-11-30 优化结论：停止在「参数/条件筛选」这条路上继续试】
+#   ① 方向 A（跨币统一 ATR 分位 gate）：嵌套 walk-forward 否掉。训练段 2020-22 选
+#      hi0.70（Calmar +0.11），**验证段 2023-24 就翻转 −0.11**，测试段 +0.12 不达
+#      +0.15 门槛，逐年 2025 +0.19 / 2026 −1.28。训练内部都泛化不了 = 最强否决。
+#      详见 04_S15方向A评估报告.md / _exp_s15_gate.py。别再调 Q 凑门槛（第 5 次事后选参）。
+#   ② 按币诊断（_diag_s15_bycoin.py）：11 币只有 BTC/AAVE 样本内外两段都正，9 币符号
+#      翻转。S15 不是纯「2026 单年幻觉」，但「挑两段都正的币」用了样本外信息 = 窥探。
+#   ③ 前视平移自检（_exp_s15_lookahead.py）：全框架 pv[k]×r[k] 有突破层前视，但空头
+#      底仓走日线状态对齐、天生无前视。平移一格后 S0 Calmar 1.24→1.31、S15 1.40→1.41，
+#      S15 vs S0 改善从 +0.16 缩到 +0.10（仍正）→ A 的证伪不是口径幻觉，结论有效。
+#   → 结论：空头底仓是危机保险非 alpha，参数/条件层面已穷尽，别再试 B/C/E；
+#     真正的瓶颈是 P0-4 执行通道（4H 级规则人工跟不上），优化资源应转向那里。
+# SHORT_BASE_BLOOD 为空集合 = 关闭空头底仓（退化为 S0）。
+SHORT_BASE_BLOOD = {"cross_fix_down"}   # 允许持空头底仓的血统（cross_fix = 连续 confirm 天站稳 MA60 下方）
+SHORT_BASE_STOP_ATR = 1.5               # 空头底仓止损：入场价 + N×ATR(入场 bar)
 
 # ---------- RANGE 段的底仓系数（2026-11-20 折中档 0.5）----------
 # 【当前生效值】RANGE 段：UP→RANGE 给满底仓 1.0；DOWN→RANGE 给半底仓 0.5。
@@ -365,7 +400,7 @@ WEIGHTS = weights_for(CAPITAL)      # 当前本金的生效权重
 
 
 def target(capital, coin, state, adding=False, closing=False, scale=1.0,
-           base_gate=1.0, range_src=None):
+           base_gate=1.0, range_src=None, blood=None, short_base_stopped=False):
     """该币当前应持有的**名义金额**（USDT，负数=空头），以及一句人话说明。
 
     state:     "UP" / "RANGE" / "DOWN"（日线 G 状态机）
@@ -379,6 +414,11 @@ def target(capital, coin, state, adding=False, closing=False, scale=1.0,
     range_src: 当前 RANGE 段的**来路**（"UP" / "DOWN" / None）。
                只有 RANGE 状态才用。查 RANGE_RATIO_BY_SRC 决定底仓比例
                （当前 UP→1.0 / DOWN→0.5）。None（数据起点）取 DEFAULT=1.0。
+    blood:     当前 DOWN 段的**血统**（strategy_1h_rsi.regime_and_blood）。
+               只在 DOWN 状态用。∈ SHORT_BASE_BLOOD 时给空头底仓 1.0×。
+               默认 None（实盘调用处暂不传）→ 行为 = 原 S0，不影响现有链路。
+    short_base_stopped: 本段空头底仓是否已止损离场（段级持久化）。True 时
+               本段不再给空头底仓。回测先行阶段实盘不传 → False。
     """
     w = weights_for(capital).get(coin)
     if coin in WATCH_ONLY:
@@ -417,6 +457,13 @@ def target(capital, coin, state, adding=False, closing=False, scale=1.0,
     # DOWN
     if not ALLOW_SHORT:
         return 0.0, "日线 DOWN → 清仓（现货模式不做空）"
+    # 空头底仓（S15）：仅「血统 ∈ SHORT_BASE_BLOOD」且「本段未止损离场」时持 1.0×。
+    # 实盘调用处暂不传 blood/short_base_stopped（默认 None/False）→ 走下面原 S0 分支。
+    if SHORT_BASE_BLOOD and blood in SHORT_BASE_BLOOD and not short_base_stopped:
+        if adding:
+            return (-(base + add),
+                    "日线 DOWN｜血统 %s｜空头底仓 1.0 + 突破 0.5" % blood)
+        return (-base, "日线 DOWN｜血统 %s｜空头底仓 1.0，等突破" % blood)
     if adding:
         return (-add, "日线 DOWN｜4H 已跌破 → 做空 %d U" % round(add))
     return (0.0, "日线 DOWN｜未跌破 → 空仓等信号")
@@ -492,13 +539,13 @@ def executable(action, side=0, pos_side=0, has_pos=True):
     pos_side ：在场仓位的方向（+1 多 / -1 空）。平多也是卖，不能只看 side。
     has_pos  ：这笔在场的仓是否真实存在（多单恒 True；空单看工单台账）
     """
-    if action in ("开仓", "持有"):
+    if action in ("开仓", "持有", "开空头底仓"):
         if side < 0 or pos_side < 0:
-            # 开仓·空：有信号就空 —— 这正是 EXECUTE_SHORT 该管的事。
+            # 开仓·空 / 开空头底仓：有信号就空 —— 这正是 EXECUTE_SHORT 该管的事。
             # 持有·空：本身不下单，但「有没有这笔仓」决定页面上标不标「未建仓」。
             return EXECUTE_SHORT and has_pos
         return True
-    if action in ("平仓", "止损临近", "即将到期"):
+    if action in ("平仓", "止损临近", "即将到期", "平空头底仓"):
         if pos_side < 0:
             return EXECUTE_SHORT and has_pos
         return True

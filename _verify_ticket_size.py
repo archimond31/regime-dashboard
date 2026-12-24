@@ -86,8 +86,16 @@ case("平仓·多 回落=加仓层", dict(coin(pos={"side": 1, "regime": "UP"}),
 case("建底仓 用 order_amount", dict(coin(action="建底仓", order_amount=28)), [], 28)
 # 6) 建底仓：没有差额时用 target
 case("建底仓 回落到 target", dict(coin(action="建底仓")), [], 122)
-# 7) 清底仓：用手上真实持有的 base_held
-case("清底仓 = base_held", dict(coin(action="清底仓", base_held=82)), [], 82)
+# 7) 清底仓：无 order_amount（老信号）时回落到 base_held
+case("清底仓 回落 = base_held", dict(coin(action="清底仓", base_held=82)), [], 82)
+# 7b) 清底仓：优先 order_amount（= 截断后的真实持有），不能读 base_held 全额。
+#     2026-12-05 BNB：目标 base_held 338、真实持有 169，旧代码让卖 338 → 超卖 2.6×。
+case("清底仓 用真实持有 169", dict(coin(c="BNB", action="清底仓",
+                                    base_held=338, order_amount=169)), [], 169)
+# 7c) RANGE(来路 DOWN, 系数 0) 的清底仓同样优先 order_amount
+case("清底仓[RANGE归零] 用真实持有",
+     dict(coin(c="SOL", state="RANGE", action="清底仓",
+               base_held=282, order_amount=71)), [], 71)
 
 
 def done_open_short(notional):

@@ -77,10 +77,12 @@ def read_heartbeat_url():
     """读 deploy/heartbeat.url 的第一行有效 URL。没有就是没配，返回 None。
 
     和 run_signal.cmd 里那段 for /f 等价（一行、只 URL、# 开头当注释）。
+    UTF-8 BOM 必须吃掉：PowerShell 5.1 的 `Set-Content -Encoding UTF8` 会写 BOM，
+    用 utf-8 读会把 \\ufeff 留在 URL 前面，curl 静默失败还看不出来。
     UUID 等同口令，不写进日志，只在 dry-run 里回显。
     """
     try:
-        with open(HB_URL, encoding="utf-8") as f:
+        with open(HB_URL, encoding="utf-8-sig") as f:
             for line in f:
                 s = line.strip()
                 if s and not s.startswith("#"):

@@ -76,6 +76,15 @@ def main():
         M.HB_URL = tmp
         check("3e 读 URL 跳过注释行", M.read_heartbeat_url() == "https://hc-ping.com/test-uuid")
 
+        # PowerShell 5.1 的 Set-Content -Encoding UTF8 会写 BOM；必须吃掉
+        with tempfile.NamedTemporaryFile("wb", delete=False) as f:
+            f.write(b"\xef\xbb\xbfhttps://hc-ping.com/bom-uuid\n")
+            tmp_bom = f.name
+        M.HB_URL = tmp_bom
+        check("3e2 UTF-8 BOM 不污染 URL",
+              M.read_heartbeat_url() == "https://hc-ping.com/bom-uuid")
+        M.HB_URL = tmp  # 恢复给下面的 dry-run 用例
+
         buf = io.StringIO()
         import logging
         lg = logging.getLogger("verify_hb")
@@ -85,8 +94,9 @@ def main():
         check("3f dry-run 不真发 ping、只回显", "https://hc-ping.com/test-uuid" in buf.getvalue())
     finally:
         M.HB_URL = orig
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+        for p in (tmp, tmp_bom):
+            if p and os.path.exists(p):
+                os.unlink(p)
 
     print("\n" + "=" * 60)
     if FAIL:

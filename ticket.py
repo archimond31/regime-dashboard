@@ -175,8 +175,15 @@ def _notional(o):
             return round(t)
         return round(o.get("base_held") or PC.CAPITAL * w * PC.BASE_RATIO)
     if a == "清底仓":
-        # 卖多少 = **手上真实持有**的底仓。信号里的 base_held 已按上一轮的闸门打过折，
-        # 不能拿全额去平 —— 闸门在仓时那是超卖。
+        # 卖多少 = **手上真实持有**的底仓，不是策略当前目标。
+        # 优先读 live_signals 算好的 order_amount（= min(base_held, 真实持有)）——
+        # 它才是截断后的可卖量。2026-12-05 BNB 就是栽在这里：VT 系数把 base_held
+        # 抬到 338 U，账户实际只有 169 U（成本口径），note 写「撤 169」但 notional
+        # 读 base_held 成了 338 → 让卖 0.78 枚、账户只有 0.30 枚，超卖 2.58 倍。
+        # 没有 order_amount 时（老信号/手工构造）才回落到 base_held。
+        oa = o.get("order_amount")
+        if oa is not None and oa > 0:
+            return round(oa)
         return round(o.get("base_held") or PC.CAPITAL * w * PC.BASE_RATIO)
     if a == "减底仓":
         # 卖多少 = 这一次要减掉的差额（order_amount，live_signals 用「已持有 − 目标」算好）。
